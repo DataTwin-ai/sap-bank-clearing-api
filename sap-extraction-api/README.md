@@ -19,8 +19,20 @@ If a second run starts, the API returns **409** and the cron run exits with **75
 
 Tables listed in `[delta] tables` (e.g. `BSID`) are not reloaded in full. The worker:
 
-1. Fetches the SAP table every `poll_seconds` (60). The OData service cannot filter, so it compares
-   the full snapshot with `active_<table>` using the SAP DDIC key.
+1. Reads SAP every `poll_seconds` (60) and compares the rows with `active_<table>` using the SAP DDIC key.
+   - `[delta] mode = watermark`: SAP returns only rows created or changed since the last pull. The RFC
+     `Z_DT_DELTA_READ` (function group `ZDT_DELTA`, `$TMP`, source in `sap_abap/Z_DT_DELTA_READ.abap`)
+     is called over SOAP-RFC from `watermark − overlap_minutes` (5).
+     - Timestamps per table: BSID/BSAD use BKPF `CPUDT`+`CPUTM` / `AEDAT` / `UPDDT`; BSAD also
+       returns items cleared by a new clearing document. VBRK uses `ERDAT`+`ERZET` / `AEDAT`.
+       VBRP uses its VBRK header plus its own `ERDAT`+`ERZET`.
+     - The watermark is SAP's own clock (`sap_extraction_state.watermark`), never the server clock.
+     - The first poll, and one poll every `full_compare_minutes` (1440), read the whole table. That
+       finds rows that left SAP (REMOVED) and resets the watermark. If the RFC fails, that poll also
+       falls back to a full read.
+     - A new BSAD row marks its BSID row REMOVED at once, so cleared invoices do not wait for the
+       full compare.
+   - `[delta] mode = full`: the whole table is read every poll through OData.
 2. A new key is inserted with a new **passportid** (`PPSAP0126270000001`, sequence in
    `MASTEROBJECTSEQUENCINGV2`), `sap_status = NEW`, `ingestion_status = PENDING`.
    A changed row gets `CHANGED` + `PENDING`.

@@ -14,7 +14,7 @@ WITH m (targetfieldname, targetfielddatatype, sourcefieldname, dataformat) AS (
     VALUES
         ('DocumentNumber',              'VARCHAR', 'belnr',      NULL),
         ('DocumentID',                  'VARCHAR', 'belnr',      NULL),
-        ('DocumentRef',                 'VARCHAR', 'xblnr',      NULL),
+        ('DocumentRef',                 'VARCHAR', 'belnr',      NULL),   -- = DocumentNumber
         ('DocumentType',                'VARCHAR', 'blart',      NULL),
         ('DocumentDate',                'DATE',    'bldat',      'YYYY-MM-DD'),
         ('PostingDate',                 'DATE',    'budat',      'YYYY-MM-DD'),

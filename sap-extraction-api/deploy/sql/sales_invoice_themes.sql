@@ -25,7 +25,7 @@ WITH rows_ (processcode, themename, targetfieldname, targetfielddatatype, source
         ('BT3H', 'SAP_VBRK_SI', 'DocumentNumber',      'VARCHAR', 'vbeln',      NULL,   NULL),
         ('BT3H', 'SAP_VBRK_SI', 'DocumentID',          'VARCHAR', 'vbeln',      NULL,   NULL),
         ('BT3H', 'SAP_VBRK_SI', 'SNO',                 'VARCHAR', '1',          'CONS', NULL),
-        ('BT3H', 'SAP_VBRK_SI', 'DocumentRef',         'VARCHAR', 'xblnr',      NULL,   NULL),
+        ('BT3H', 'SAP_VBRK_SI', 'DocumentRef',         'VARCHAR', 'vbeln',      NULL,   NULL),   -- = DocumentNumber
         ('BT3H', 'SAP_VBRK_SI', 'DocumentType',        'VARCHAR', 'fkart',      NULL,   NULL),
         ('BT3H', 'SAP_VBRK_SI', 'DocumentDate',        'DATE',    'fkdat',      NULL,   'YYYY-MM-DD'),
         ('BT3H', 'SAP_VBRK_SI', 'SenderAccount',       'VARCHAR', 'kunrg',      NULL,   NULL),

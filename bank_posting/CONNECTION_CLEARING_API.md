@@ -101,7 +101,7 @@ once at request level or per item (the item value wins).
 | `items[].amount` | yes | Gross amount |
 | `customer` | yes | **SAP** customer number. Default: `[customers:…]` by the invoice's `active_bt3i.sendername` |
 | `company_code` | yes | SAP company code. Default: `[org:…]` |
-| `gl_account` | yes | Revenue G/L account. Default: `[org:…]` |
+| `gl_account` | no | Revenue G/L account. Default: from SAP, the G/L of the latest earlier invoice of the same document type (DR) for this customer (BSIS credit line, not tax), else of any customer of the company code; its tax code too when `tax_code` is not sent. Then `[company:…]` / `[org:…]`. The response says where it came from (`gl_from`). |
 | `currency` | yes | Currency. Default: `[org:…]` |
 | `doc_date` | yes | Invoice date `YYYY-MM-DD` |
 | `posting_date` | no | Default `doc_date`. The SAP period must be open: send today's date for old invoices (a doc date of 2026-03-15 falls in the closed period 012/2025) |

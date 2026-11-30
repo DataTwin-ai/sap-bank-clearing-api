@@ -83,7 +83,7 @@ def load_bank_config() -> Dict[str, str]:
         # two-step flow: bank receipt posted on account (clear = false), cleared later after the match
         "post_only_rfc_function": sec.get("post_only_rfc_function", "Z_BANK_POST"),
         "clear_only_rfc_function": sec.get("clear_only_rfc_function", "Z_CUST_CLEAR"),
-        "clearing_doc_type": sec.get("clearing_doc_type", "AB").strip().upper(),
+        "clearing_doc_type": sec.get("clearing_doc_type", "DZ").strip().upper(),
         "cnx_clearing_column": sec.get("cnx_clearing_column", "clearingdocid").strip().lower(),
         # BELNR = SAP document number from active_bt3i.documentid (set by /api/invoice/post)
         "clearing_match_by": sec.get("clearing_match_by", "BELNR").strip().upper(),

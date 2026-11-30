@@ -4,7 +4,7 @@ FUNCTION z_cust_clear
     VALUE(iv_kunnr) TYPE kunnr
     VALUE(iv_budat) TYPE budat
     VALUE(iv_bldat) TYPE bldat OPTIONAL
-    VALUE(iv_blart) TYPE blart DEFAULT 'AB'
+    VALUE(iv_blart) TYPE blart DEFAULT 'DZ'
     VALUE(iv_monat) TYPE monat OPTIONAL
     VALUE(iv_waers) TYPE waers
     VALUE(iv_docs) TYPE string

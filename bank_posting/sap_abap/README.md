@@ -124,7 +124,7 @@ line 1 key 40 bank G/L (debit), line 2 key 15 customer (credit, stays open on ac
 `Z_CUST_CLEAR` clears open items that are already posted (FB05 `UMBUCHNG`, `POSTING_INTERFACE_CLEARING`):
 `IV_DOCS` = document numbers (payment + invoices), comma separated. Every document must be open for the
 customer in `IV_WAERS` and the balance must be 0, else `E` and nothing is posted. SAP creates a clearing
-document only (`IV_BLART`, default `AB`). `EV_STATUS`: `S` cleared (`EV_CLEARED` items), `W` clearing
+document only (`IV_BLART`, default `DZ`; `AB` uses number range 02, which DAT1 has not got for 2026). `EV_STATUS`: `S` cleared (`EV_CLEARED` items), `W` clearing
 document posted but not every item found cleared, `E` error.
 
 Tested 2026-12-01: `Z_BANK_POST` simulation DAT1 / 30000001 / G/L 24520000 / 2,102,760 INR → `V`;

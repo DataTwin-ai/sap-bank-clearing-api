@@ -425,8 +425,13 @@ class ClearingRequest(BaseModel):
     connection_id: str = Field(description="Connection id (active_cnx.documentid)")
     company_code: Optional[str] = Field(default=None, description="SAP company code (BUKRS)")
     customer: Optional[str] = Field(default=None, description="SAP customer number (KUNNR)")
-    bank_gl: Optional[str] = Field(default=None, description="Bank G/L account (HKONT)")
-    currency: Optional[str] = Field(default=None, description="Currency (WAERS)")
+    bank_gl: Optional[str] = Field(
+        default=None, description="Bank G/L account (HKONT). Default: SAP house bank account (bank_account), then config"
+    )
+    bank_account: Optional[str] = Field(
+        default=None, description="Bank account number the money came into (SAP T012K-BANKN): bank G/L is read from SAP"
+    )
+    currency: Optional[str] = Field(default=None, description="Currency (WAERS). Default: currency of the SAP invoices")
     posting_date: Optional[str] = Field(default=None, description="Posting date (YYYY-MM-DD)")
     doc_date: Optional[str] = Field(default=None, description="Document date (default: posting_date)")
     value_date: Optional[str] = Field(default=None, description="Value date (optional)")

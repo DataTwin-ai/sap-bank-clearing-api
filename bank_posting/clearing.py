@@ -39,6 +39,7 @@ from bank_posting.posting import (
     alpha,
     configured_sap_tables,
     db_company_codes,
+    fill_bank_values_from_sap,
     is_true,
     load_bank_config,
     logger,
@@ -159,6 +160,7 @@ def normalise_clearing(p: Dict[str, Any], cfg: Dict[str, Any], org: Optional[Dic
         "company_code": _text(pick("company_code")).upper(),
         "customer": alpha(pick("customer")),
         "bank_gl": alpha(pick("bank_gl")),
+        "bank_account": _text(p.get("bank_account")),
         "currency": _text(pick("currency")).upper(),
         "posting_date_raw": p.get("posting_date"),
         "posting_date": posting,
@@ -527,16 +529,37 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
             errs.append(f"Connection has several customer names ({', '.join(names)}): send 'customer'")
 
     # 3. company values: [company:<bukrs>] > [org:<org_id>] (only where the request left them empty)
+    #    Currency: request > SAP open invoices > config. Bank G/L: request > SAP house bank account
+    #    with the bank_account number (T012K) > config > the company's only SAP house bank account.
     defaults = sap_defaults(item["org_id"], item["company_code"])
     if not item["company_code"] and defaults.get("company_code"):
         item["company_code"] = defaults["company_code"].strip().upper()
         from_config.append("company_code")
         defaults = sap_defaults(item["org_id"], item["company_code"])
+    from_sap: List[str] = []
+    refs = [i["invoice_ref"] for i in usable]
+    if item["company_code"] and (not item["currency"] or not item["bank_gl"]):
+        try:
+            idx = sap_index()
+        except RuntimeError as e:
+            idx = None
+            logger.warning(f"{log}: currency / bank G/L not read from SAP: {e}")
+        err = fill_bank_values_from_sap(idx, item, match_by, refs, from_sap)
+        if err:
+            errs.append(err)
+    else:
+        idx = None
     for key, conv in (("bank_gl", alpha), ("currency", str.upper), ("house_bank", str.upper),
                       ("house_bank_account", str.upper)):
         if not item[key] and defaults.get(key):
             item[key] = conv(defaults[key].strip())
             from_config.append(key)
+    if not item["bank_gl"] and idx is not None and not errs:
+        fill_bank_values_from_sap(idx, item, match_by, refs, from_sap, after_config=True)
+    item["currency"] = item["currency"].upper()
+    item["bank_gl"] = alpha(item["bank_gl"]) if item["bank_gl"] else ""
+    if from_sap:
+        logger.info(f"{log}: from SAP: " + "; ".join(from_sap))
     if _blank(payload.get("doc_type")) and defaults.get("doc_type"):
         item["doc_type"] = defaults["doc_type"].strip().upper()
         from_config.append("doc_type")
@@ -626,6 +649,7 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
         ],
         "filled_from_connection": filled,
         "from_config": from_config,
+        **({"from_sap": from_sap} if from_sap else {}),
         **({"company_from": company_from} if company_from else {}),
         **({"customer_from": customer_from} if customer_from else {}),
         "connection": {

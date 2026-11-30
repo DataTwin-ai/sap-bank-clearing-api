@@ -97,6 +97,24 @@ curl -X POST http://localhost:8000/api/bank/post \
 
 Row statuses in the response: `VALID`, `INVALID`, `SUCCESS`, `POSTED_NOT_CLEARED`, `ERROR`, `NOT_POSTED`.
 
+### Post now, clear after the match (two steps)
+
+1. `POST /api/bank/post` with `"clear": false`: RFC `Z_BANK_POST` posts the bank receipt on account
+   (Dr bank G/L 40, Cr customer 15). Nothing is cleared; the payment stays an open credit of the customer.
+   - Response: `status` `POSTED` with `document_no` / `fiscal_year` (`ALREADY_POSTED` when SAP already has
+     this UTR; its document is returned again).
+   - DB: `active_bs.documentid` = SAP document (bank row with `transactionref` = UTR).
+   - No invoice is needed, the UTR is. `company_code` + `customer` come from the request, the Excel file, or
+     an `invoice_ref` that SAP finds open (its amount need not match).
+   - `dry_run: true` runs an SAP simulation (FB01 checks, nothing saved): `sap_simulation` in each row.
+2. `POST /api/clearing/post` (org_id + connection_id) when the match is complete. If the connection's bank
+   receipt is already in SAP (`payment_doc` in the request, else `active_bs.documentid` by UTR, else an open
+   customer credit in SAP with reference / assignment = UTR), RFC `Z_CUST_CLEAR` clears that payment against
+   the invoices: no new line items, a clearing document only (`mode: "clear_only"`).
+   - Only a full match is cleared: payment + invoices are open for the customer, same currency, balance 0.
+   - Response: `clearing_doc`, `clearing_date`. DB: `active_cnx.clearingdocid` = clearing document.
+   - A bank receipt that is not in SAP yet is posted and cleared in one document, as before (`mode: "post_and_clear"`).
+
 ### Bank vs invoice files
 
 `file_type` selects the flow; when omitted it is detected from the Excel header.

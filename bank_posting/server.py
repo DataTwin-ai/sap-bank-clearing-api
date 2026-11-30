@@ -162,6 +162,16 @@ class BankPostingRequest(BaseModel):
         default=True,
         description="Update active_bt3i and active_bs tables with SAP document number",
     )
+    clear: bool = Field(
+        default=True,
+        description=(
+            "Bank files: true = post the receipt and clear the invoice in one SAP document. "
+            "false = post the receipt on account only (RFC Z_BANK_POST): the SAP document number is "
+            "returned and saved in active_bs.documentid (by UTR); the invoice stays open and is cleared "
+            "later by POST /api/clearing/post when the match is complete. No invoice is needed then, "
+            "but company_code + customer are (or an invoice_ref to find them in SAP)."
+        ),
+    )
     items: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="Direct list of posting items instead of file_path",
@@ -449,6 +459,14 @@ class ClearingRequest(BaseModel):
         default=None, description="SAP field the invoice_ref is matched on: XBLNR | ZUONR | BELNR (default from config)"
     )
     item_text: Optional[str] = Field(default=None, description="Bank line text (default: '<connection_id> <utr>')")
+    payment_doc: Optional[str] = Field(
+        default=None,
+        description=(
+            "SAP document of the bank receipt when it was already posted on account (POST /api/bank/post with "
+            "clear = false). Default: active_bs.documentid of the bank row (by UTR), else the open customer "
+            "credit in SAP with reference = UTR. When found, only the clearing is done (RFC Z_CUST_CLEAR)."
+        ),
+    )
     house_bank: Optional[str] = Field(default=None, description="SAP house bank (HBKID), if the bank G/L requires it")
     house_bank_account: Optional[str] = Field(default=None, description="SAP house bank account ID (HKTID)")
     doc_type: Optional[str] = Field(default=None, description="SAP document type (default DZ)")
@@ -758,6 +776,7 @@ async def bank_post(payload: BankPostingRequest):
             update_db=bool(payload.update_db),
             tenant_id=payload.tenant_id,
             org_id=payload.org_id,
+            clear=bool(payload.clear),
         )
         return res
     except (ValueError, FileNotFoundError) as e:

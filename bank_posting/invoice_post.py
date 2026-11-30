@@ -245,7 +245,9 @@ def process_invoice_post(payload: Dict[str, Any], dry_run: bool = False, update_
     linked_ids = {k: v["ids"] for k, v in bt3i.items()}
 
     # Per item: company code = item / Excel > request > active_bt3i.bukrs (SAP extraction) > [org:<org_id>];
-    # G/L, tax code, currency, document type = item / Excel > request > [company:<bukrs>] > [org:<org_id>]
+    # revenue G/L (+ its tax code) = item / Excel > request > SAP (latest earlier invoice of the customer,
+    #   else of the company) > [company:<bukrs>] > [org:<org_id>];
+    # tax code, currency, document type = item / Excel > request > [company:<bukrs>] > [org:<org_id>]
     keys = ("company_code", "customer", "gl_account", "tax_code", "currency",
             "doc_date", "posting_date", "baseline_date", "period", "doc_type")
     from_config_set = set()
@@ -272,6 +274,10 @@ def process_invoice_post(payload: Dict[str, Any], dry_run: bool = False, update_
                     from_config_set.add(k)
         it = normalise_invoice_post(r, defaults, cfg)
         it["company_note"] = company_note
+        # revenue G/L: item / request > SAP (how earlier invoices were posted) > config
+        it["gl_from"] = ("request" if not (_blank(r.get("gl_account")) and _blank(payload.get("gl_account")))
+                         else "config" if it["gl_account"] else None)
+        it["tax_given"] = not (_blank(r.get("tax_code")) and _blank(payload.get("tax_code")))
         items.append(it)
     from_config = sorted(from_config_set)
     if from_config:
@@ -307,6 +313,25 @@ def process_invoice_post(payload: Dict[str, Any], dry_run: bool = False, update_
     seen = set()
     index: Optional[SAPInvoiceIndex] = None
 
+    # revenue G/L from SAP for items that did not send one
+    need_gl = [i for i in items if i["gl_from"] != "request" and i["company_code"] and i["customer"]]
+    if need_gl:
+        try:
+            index = SAPInvoiceIndex()
+        except Exception as e:
+            raise RuntimeError(f"Could not read customers / invoices from SAP: {e}") from e
+        for i in need_gl:
+            gl, tax, note = index.revenue_gl(i["company_code"], i["customer"], i["doc_type"])
+            if gl:
+                i["gl_account"], i["gl_from"] = gl, note
+                if not i["tax_given"]:
+                    i["tax_code"] = tax
+                logger.info(f"{log} row {i['row']}: {note}" + (f", tax code {tax}" if tax and not i["tax_given"] else ""))
+            elif i["gl_from"] == "config":
+                i["gl_from"] = f"config [company:{i['company_code']}] (no earlier {i['doc_type']} invoice in SAP)"
+        if not any((i.get("gl_from") or "").startswith("config") for i in items):
+            from_config = [k for k in from_config if k != "gl_account"]
+
     for item in items:
         errs = validate_invoice_post(item)
         if not item["customer"] and item["customer_note"]:
@@ -341,6 +366,7 @@ def process_invoice_post(payload: Dict[str, Any], dry_run: bool = False, update_
             **({"customer_from": item["customer_note"]} if item["customer"] and item["customer_note"] else {}),
             **({"company_from": item["company_note"]} if item.get("company_note") else {}),
             "gl_account": item["gl_account"],
+            **({"gl_from": item["gl_from"]} if item.get("gl_from") else {}),
             "tax_code": item["tax_code"] or None,
             "amount": float(item["amount"]) if item["amount"] is not None else None,
             "currency": item["currency"],

@@ -140,6 +140,8 @@ class SAPInvoiceIndex:
 
     def __init__(self):
         x = SAPODataExtractor()
+        self._x = x
+        self._gl_lines: Optional[List[Dict[str, Any]]] = None
         self.customers = CustomerIndex(x)
         self.items: List[Dict[str, Any]] = []
         for table, state in (("BSID", "OPEN"), ("BSAD", "CLEARED")):
@@ -149,6 +151,41 @@ class SAPInvoiceIndex:
 
     def check_customer(self, kunnr: str, bukrs: str) -> List[str]:
         return self.customers.check(kunnr, bukrs)
+
+    def revenue_gl(self, bukrs: str, kunnr: str, doc_type: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """
+        Revenue G/L (and its tax code) the way SAP posted the latest earlier invoice of this document type:
+        the customer's own invoices first, then any invoice of the company code.
+        G/L lines (BSIS) of the invoice: credit, not a tax line; the largest one.
+        Returns (gl, tax_code, note); (None, None, None) when SAP has no such invoice.
+        """
+        if self._gl_lines is None:
+            try:
+                self._gl_lines = [r for r in self._x.fetch_table_data("BSIS").to_dict("records")
+                                  if str(r.get("shkzg")) == "H" and _text(r.get("buzid")) != "T"]
+            except Exception as e:
+                logger.warning(f"[INVOICE] G/L line items (BSIS) could not be read from SAP: {e}")
+                self._gl_lines = []
+        lines: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for r in self._gl_lines:
+            if str(r.get("bukrs", "")).upper() == bukrs and _text(r.get("blart")).upper() == doc_type:
+                lines.setdefault((alpha(r.get("belnr")), _text(r.get("gjahr"))), []).append(r)
+        invoices = [r for r in self.items
+                    if str(r.get("bukrs", "")).upper() == bukrs and str(r.get("shkzg")) == "S"
+                    and _text(r.get("blart")).upper() == doc_type
+                    and (alpha(r.get("belnr")), _text(r.get("gjahr"))) in lines]
+        own = [r for r in invoices if alpha(r.get("kunnr")) == kunnr]
+        for scope, cands in ((f"customer {kunnr.lstrip('0')}", own), (f"company {bukrs}", invoices)):
+            if not cands:
+                continue
+            doc = max(cands, key=lambda r: (_text(r.get("budat")), alpha(r.get("belnr"))))
+            key = (alpha(doc.get("belnr")), _text(doc.get("gjahr")))
+            line = max(lines[key], key=lambda r: float(r.get("wrbtr") or 0))
+            gl = alpha(line.get("hkont"))
+            return gl, _text(line.get("mwskz")).upper(), (
+                f"revenue G/L {gl.lstrip('0')} from SAP: latest {doc_type} invoice of {scope} "
+                f"({key[0]}/{key[1]}, posted {_text(doc.get('budat'))})")
+        return None, None, None
 
     def find_invoice(self, kunnr: str, bukrs: str, ref: str, match_by: str) -> List[Dict[str, Any]]:
         fields = ("xblnr", "zuonr") if match_by == "ANY" else (match_by.lower(),)

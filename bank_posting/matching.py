@@ -2,8 +2,9 @@
 SAP auto-match: bank receipts -> SAP open invoices -> connection -> clearing.
 
 POST /api/clearing/match
-    1. Bank receipts of the org: public.active_bs, credit > 0, not posted in SAP yet
-       (documentid empty). Optional date range / bank_refs. A receipt that already has a
+    1. Bank receipts of the org: public.active_bs, credit > 0, not cleared in SAP yet: documentid
+       empty, or documentid = a payment posted on account (POST /api/bank/post, clear = false) that is
+       still an open customer credit in SAP BSID. Optional date range / bank_refs. A receipt that already has a
        connection in active_cnx is reported (CONNECTED) and not matched again.
     2. SAP open invoices: live BSID (customer items, no special G/L), customer names from KNA1,
        only in the org's company codes:
@@ -182,8 +183,9 @@ def org_company_codes(org_id: str, env: Optional[str] = None) -> Tuple[Optional[
 
 def load_bank_receipts(org_id: str, date_from: Optional[date] = None, date_to: Optional[date] = None,
                        bank_refs: Optional[List[str]] = None, env: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Credit rows of active_bs for the org that are not posted in SAP yet (documentid empty)."""
-    where = ["orgid = %s", "coalesce(credit, 0) > 0", "coalesce(trim(documentid), '') = ''"]
+    """Credit rows of active_bs for the org. documentid = SAP document when it was posted on account;
+    the caller keeps those only while that payment is still open in SAP."""
+    where = ["orgid = %s", "coalesce(credit, 0) > 0"]
     args: List[Any] = [org_id]
     if date_from:
         where.append("transactiondate >= %s")
@@ -201,7 +203,7 @@ def load_bank_receipts(org_id: str, date_from: Optional[date] = None, date_to: O
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT accountnumber, transactiondate, sno, credit, transactioncurrency, transactionref, "
-                "utr, transactionnumber, transactiondescription, remittername, valuedate "
+                "utr, transactionnumber, transactiondescription, remittername, valuedate, documentid "
                 f"FROM public.{BANK_TABLE} WHERE " + " AND ".join(where)
                 + " ORDER BY transactiondate, length(sno), sno",
                 args,
@@ -216,6 +218,7 @@ def load_bank_receipts(org_id: str, date_from: Optional[date] = None, date_to: O
             "account": _text(r[0]), "date": r[1], "sno": _text(r[2]), "amount": _dec(r[3]),
             "currency": _text(r[4]).upper(), "utr": _text(r[5]) or _text(r[6]),
             "transaction_number": _text(r[7]), "narration": narration, "value_date": r[10],
+            "documentid": _text(r[11]),
         })
     return out
 
@@ -693,6 +696,13 @@ def process_auto_match(payload: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as e:
         logger.exception(f"{log}: could not read {', '.join(tables)} from SAP: {e}")
         raise RuntimeError(f"Could not read {', '.join(tables)} from SAP: {e}") from e
+    # receipts posted on account earlier stay in while their SAP payment is open; cleared ones are left out
+    open_payments = {alpha(r.get("belnr")) for r in sap_index.rows if str(r.get("shkzg")) == "H"}
+    posted_earlier = [b for b in receipts if b.get("documentid")]
+    receipts = [b for b in receipts if not b.get("documentid") or alpha(b["documentid"]) in open_payments]
+    if posted_earlier:
+        logger.info(f"{log}: {len(posted_earlier)} receipt(s) already have an SAP document; "
+                    f"{sum(1 for b in posted_earlier if alpha(b['documentid']) in open_payments)} still open on account")
     invoices, skipped = open_invoices(sap_index, codes, cnx["open_invoices"])
     by_customer: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     for i in invoices:
@@ -709,7 +719,8 @@ def process_auto_match(payload: Dict[str, Any]) -> Dict[str, Any]:
             "bank": {"transaction_number": bank["transaction_number"], "utr": bank["utr"],
                      "date": bank["date"].isoformat() if bank["date"] else None, "amount": float(bank["amount"]),
                      "currency": currency + ("" if bank["currency"] else " (default)"),
-                     "account": bank["account"], "sno": bank["sno"], "narration": bank["narration"]},
+                     "account": bank["account"], "sno": bank["sno"], "narration": bank["narration"],
+                     **({"sap_payment": bank["documentid"]} if bank.get("documentid") else {})},
             "connection_id": bank["transaction_number"],
         }
         cid = bank["transaction_number"] if bank["transaction_number"] in cnx["by_id"] \

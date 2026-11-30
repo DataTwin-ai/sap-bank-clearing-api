@@ -59,6 +59,17 @@ Request body for `POST /api/bank/post` (send **either** `items` **or** `file_pat
 | `check_open_items` | from config | Validate against live SAP BSID before posting |
 | `update_db` | `true` | Write document numbers to `active_bt3i` / `active_bs` |
 
+Values a row (or the Excel file) leaves empty are filled in this order:
+
+| Value | 1st | 2nd | 3rd | 4th |
+|---|---|---|---|---|
+| `company_code`, `customer` | request / Excel | SAP open item of the invoice (BSID) | DataTwin table | `[org:<org_id>]` |
+| `currency` | request / Excel `WAERS` | currency of the open invoice in SAP (BSID `WAERS`) | `[company:<bukrs>]` | |
+| `bank_gl` | request / Excel `NEWKO_2` / `HKONT` | SAP house bank account whose number is `bank_account` (Excel `BANKN`, T012K `BANKN` → `HKONT`) | `[company:<bukrs>] bank_gl` | the company's only SAP house bank account (T012K) |
+
+An unknown `bank_account` makes the row INVALID. A company code with no house bank account in SAP (e.g. DAT1)
+needs `bank_gl` in the request or in `[company:<bukrs>]`. `POST /api/clearing/post` uses the same order.
+
 ### Authorization
 
 All `/api/bank/*` endpoints require an API key in the `X-API-Key` header

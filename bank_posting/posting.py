@@ -64,6 +64,8 @@ EXCEL_COLUMNS = {
     "WRBTR_2": "amount",
     "ZUONR_2": "bank_assignment",
     "SGTXT_2": "item_text",
+    # optional: account number the money came into (SAP T012K-BANKN) -> bank G/L from SAP
+    "BANKN": "bank_account",
 }
 
 
@@ -554,6 +556,7 @@ def bank_items_from_rows(rows: List[tuple]) -> List[Dict[str, Any]]:
                 "company_code": row_dict.get("KKBER") or row_dict.get("BUKRS"),
                 "customer": row_dict.get("ACCNT"),
                 "bank_gl": row_dict.get("HKONT"),
+                "bank_account": row_dict.get("BANKN"),
                 "amount": amt,
                 "cust_amount": cust_amt,
                 "invoice_ref": row_dict.get("ZUONR") or row_dict.get("XBLNR"),
@@ -570,7 +573,7 @@ def bank_items_from_rows(rows: List[tuple]) -> List[Dict[str, Any]]:
     missing = [
         h
         for h, f in EXCEL_COLUMNS.items()
-        if f not in col_idx and h not in ("ZFBDT", "ZUONR_2", "SGTXT_1", "MONAT")
+        if f not in col_idx and h not in ("ZFBDT", "ZUONR_2", "SGTXT_1", "MONAT", "BANKN")
     ]
     if missing:
         raise ValueError(f"Excel header is missing columns: {', '.join(missing)}")
@@ -601,6 +604,7 @@ def normalise(raw: Dict[str, Any], defaults: Dict[str, str]) -> Dict[str, Any]:
         "currency": _text(raw.get("currency")).upper(),
         "customer": alpha(raw.get("customer")),
         "bank_gl": alpha(raw.get("bank_gl")),
+        "bank_account": _text(raw.get("bank_account")),
         "amount_raw": raw.get("amount"),
         "amount": parse_amount(raw.get("amount")),
         "cust_amount_raw": raw.get("cust_amount"),
@@ -726,6 +730,33 @@ class OpenItemIndex:
             if "KNA1" in tables or "KNB1" in tables
             else None
         )
+        self._x = x
+        self._house_banks: Optional[List[Dict[str, Any]]] = None
+        self.house_bank_error: Optional[str] = None
+
+    def house_bank_accounts(self, bukrs: str) -> List[Dict[str, Any]]:
+        """SAP house bank accounts (T012K) of one company code. Read once; [] if T012K cannot be read."""
+        if self._house_banks is None:
+            try:
+                self._house_banks = _records(self._x, "T012K")
+            except Exception as e:
+                self.house_bank_error = str(e)
+                logger.warning(f"[BANK] house bank accounts (T012K) could not be read from SAP: {e}")
+                self._house_banks = []
+        return [r for r in self._house_banks if str(r.get("bukrs", "")).upper() == bukrs]
+
+    def invoice_currency(self, bukrs: str, kunnr: Optional[str], field: str, refs: List[str]) -> Optional[str]:
+        """Currency (WAERS) of the open invoice(s) in SAP; None when not found or mixed."""
+        key = field.lower()
+        wanted = {alpha(v) if field == "BELNR" else _text(v).upper() for v in refs if _text(v)}
+        found = set()
+        for r in self.rows:
+            if str(r.get("bukrs", "")).upper() != bukrs or (kunnr and alpha(r.get("kunnr")) != kunnr):
+                continue
+            cand = alpha(r.get(key)) if field == "BELNR" else str(r.get(key) or "").strip().upper()
+            if cand and cand in wanted and _text(r.get("waers")):
+                found.add(_text(r.get("waers")).upper())
+        return found.pop() if len(found) == 1 else None
 
     @staticmethod
     def _match(
@@ -809,6 +840,70 @@ def resolve_company(
         return None, None, None
     return None, None, ("open in several SAP company codes ("
                         + ", ".join(f"{b} / {k}" for b, k in sorted(candidates)) + "): send company_code")
+
+
+def _bank_no(v: Any) -> str:
+    """Bank account number for comparing: letters and digits only, no leading zeros."""
+    return re.sub(r"[^A-Z0-9]", "", _text(v).upper()).lstrip("0")
+
+
+def sap_bank_gl(
+    index: OpenItemIndex, bukrs: str, currency: str = "", bank_account: Any = None
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Bank G/L from the SAP house bank accounts (T012K) of the company code.
+      bank_account given (the account the money came into): the account with that number (BANKN).
+      no bank_account: the company's only account in this currency (or its only account).
+    Returns (bank_gl, note, error); error only when bank_account is given and SAP has no such account.
+    """
+    accounts = index.house_bank_accounts(bukrs)
+    if index.house_bank_error:
+        return None, None, None
+    if not _blank(bank_account):
+        hits = [a for a in accounts if _bank_no(a.get("bankn")) == _bank_no(bank_account)]
+        if not hits:
+            return None, None, (f"Bank account '{_text(bank_account)}' is not a house bank account of "
+                                f"company {bukrs} in SAP (T012K)")
+    else:
+        hits = [a for a in accounts if currency and _text(a.get("waers")).upper() == currency] or accounts
+    gls = {alpha(a.get("hkont")) for a in hits if _text(a.get("hkont"))}
+    if len(gls) != 1:
+        return None, None, None
+    a = hits[0]
+    gl = gls.pop()
+    return gl, (f"bank G/L {gl.lstrip('0')} from SAP house bank {_text(a.get('hbkid'))}/"
+                f"{_text(a.get('hktid'))} (account {_text(a.get('bankn'))})"), None
+
+
+def fill_bank_values_from_sap(
+    index: Optional[OpenItemIndex], row: Dict[str, Any], match_by: str, refs: List[str],
+    notes: List[str], after_config: bool = False,
+) -> Optional[str]:
+    """
+    Fills the empty currency / bank_gl of a row (keys company_code, customer, currency, bank_gl,
+    bank_account) from SAP, so they need not be kept in config.ini:
+      before config (after_config=False): currency = currency of the open invoice(s);
+        bank_gl = the house bank account with the number in bank_account (T012K).
+      after config (after_config=True): bank_gl = the company's only house bank account.
+    Order: request / Excel > SAP invoice / bank account number > config.ini > only house bank account.
+    Returns an error message, or None.
+    """
+    bukrs = _text(row.get("company_code")).upper()
+    if index is None or not bukrs:
+        return None
+    if not after_config and _blank(row.get("currency")) and refs:
+        cur = index.invoice_currency(bukrs, alpha(row.get("customer")) or None, match_by, refs)
+        if cur:
+            row["currency"] = cur
+            notes.append(f"currency {cur} from the SAP invoice")
+    if not _blank(row.get("bank_gl")) or (not after_config and _blank(row.get("bank_account"))):
+        return None
+    gl, note, err = sap_bank_gl(index, bukrs, _text(row.get("currency")).upper(),
+                                None if after_config else row.get("bank_account"))
+    if gl:
+        row["bank_gl"] = gl
+        notes.append(note)
+    return err
 
 
 def check_open_items(
@@ -1055,7 +1150,9 @@ def process_bank_posting(
     #   > DataTwin table (bukrs from SAP extraction) > config.ini [org:<org_id>].
     # SAP comes before the DataTwin table: document numbers repeat across company codes
     # (1800000003 is in 01AB, ITC3 and SGG1), and only SAP knows which one is open with this amount.
-    # Then bank G/L, house bank, currency, value date: row > [company:<bukrs>] > [org:<org_id>].
+    # Currency: row > SAP open invoice > config. Bank G/L: row > SAP house bank account with the
+    # bank_account number (T012K) > config > the company's only SAP house bank account.
+    # House bank, value date: row > [company:<bukrs>] > [org:<org_id>].
     need_db = [_text(r.get("invoice_ref")) for r in raw_items
                if _blank(r.get("company_code")) and not _blank(r.get("invoice_ref"))]
     db_codes: Dict[str, List[str]] = {}
@@ -1088,11 +1185,23 @@ def process_bank_posting(
                 elif note:
                     resolved.append(note)
         defaults = sap_defaults(org_id, _text(raw.get("company_code")))
+        if _blank(raw.get("company_code")) and defaults.get("company_code"):
+            raw["company_code"] = defaults["company_code"]
+            if "company_code" not in from_config:
+                from_config.append("company_code")
+            defaults = sap_defaults(org_id, _text(raw.get("company_code")))
+        # currency / bank G/L: SAP first, config.ini only where SAP does not tell
+        row_errs: List[str] = []
+        err = fill_bank_values_from_sap(index, raw, match_by, [ref], resolved)
+        if err:
+            row_errs.append(err)
         for k in BANK_ORG_KEYS:
             if _blank(raw.get(k)) and defaults.get(k):
                 raw[k] = defaults[k]
                 if k not in from_config:
                     from_config.append(k)
+        if not row_errs:
+            fill_bank_values_from_sap(index, raw, match_by, [ref], resolved, after_config=True)
         if _blank(raw.get("value_date")) and is_true(defaults.get("value_date_required")):
             raw["value_date"] = raw.get("posting_date")
             if "value_date (= posting_date)" not in from_config:
@@ -1100,7 +1209,7 @@ def process_bank_posting(
         if resolved:
             logger.info(f"[BANK POST] {batch_id} row {raw.get('row')}: " + "; ".join(resolved))
         item = normalise(raw, cfg)
-        errs = validate(item)
+        errs = row_errs + validate(item)
         key = (item["company_code"], item["customer"], item["invoice_ref"].upper())
         if not errs and key in seen:
             errs.append(

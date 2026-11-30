@@ -25,7 +25,7 @@ import hashlib
 import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import psycopg2
@@ -83,6 +83,12 @@ def delta_settings() -> Dict[str, Any]:
         "passport_prefix": settings.get("delta", "passport_prefix", "DELTA_PASSPORT_PREFIX", "PPSAP"),
         "tenant_id": settings.get("defaults", "tenant_id", "TENANT_ID", "DM00005"),
         "org_id": settings.sync_org_id(),
+        # full = read the whole table every poll; watermark = ask SAP (Z_DT_DELTA_READ) only for rows
+        # created / changed since the last pull, with a full compare every full_compare_minutes
+        "mode": settings.get("delta", "mode", "DELTA_MODE", "full").strip().lower(),
+        "overlap_minutes": max(0, settings.get_int("delta", "overlap_minutes", "DELTA_OVERLAP_MINUTES", 5)),
+        "full_compare_minutes": max(5, settings.get_int("delta", "full_compare_minutes",
+                                                        "DELTA_FULL_COMPARE_MINUTES", 1440)),
     }
 
 
@@ -220,6 +226,14 @@ def ensure_control_tables(cur) -> None:
             last_error       text,
             updated_at       timestamptz NOT NULL DEFAULT now()
         )""")
+    # watermark pull: SAP server time of the last successful pull (SAP local time, no zone)
+    cur.execute("""SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'
+                   AND table_name = %s AND column_name IN ('watermark', 'last_full_at', 'poll_mode')""", (STATE_TABLE,))
+    if cur.fetchone()[0] < 3:
+        cur.execute(f"""ALTER TABLE public.{STATE_TABLE}
+                        ADD COLUMN IF NOT EXISTS watermark    timestamp,
+                        ADD COLUMN IF NOT EXISTS last_full_at timestamptz,
+                        ADD COLUMN IF NOT EXISTS poll_mode    text""")
     cur.execute(f"""
         CREATE TABLE IF NOT EXISTS public.{RUN_TABLE} (
             run_id         text PRIMARY KEY,
@@ -464,6 +478,80 @@ def init_table(sap_table: str, env: Optional[str] = None, target: Optional[str] 
 # ---------------------------------------------------------------------------
 # Poll
 # ---------------------------------------------------------------------------
+def _read_sap(cur, sap_table: str, target: str, cfg: Dict[str, Any],
+              odata: Optional[SAPODataExtractor]) -> Tuple[Dict[str, Any], str, Optional[datetime]]:
+    """
+    Reads SAP for one poll. Returns (snapshot, poll_mode, sap_clock).
+
+    mode = full: the whole table via OData (sap_clock None).
+    mode = watermark:
+      * watermark known and full compare not due -> Z_DT_DELTA_READ for rows created / changed since
+        watermark - overlap ("watermark" poll, snapshot is partial);
+      * otherwise (first poll, daily full compare, or the RFC failed) -> SAP clock first, then the whole
+        table ("full" poll); the clock read BEFORE the full read becomes the watermark.
+    """
+    odata = odata or SAPODataExtractor()
+    if cfg["mode"] != "watermark":
+        return odata.fetch_records(sap_table, quiet=True), "full", None
+
+    from sap_rfc import SAPRfcClient   # local import: only needed in watermark mode
+    cur.execute(f"""SELECT watermark, last_full_at < now() - make_interval(mins => %s)
+                    FROM public.{STATE_TABLE} WHERE target_table = %s""", (cfg["full_compare_minutes"], target))
+    row = cur.fetchone()
+    watermark, full_due = (row[0], row[1] is not False) if row else (None, True)
+    rfc = SAPRfcClient(odata.config)
+
+    if watermark is not None and not full_due:
+        since = watermark - timedelta(minutes=cfg["overlap_minutes"])
+        try:
+            rows, clock = rfc.changed_rows(sap_table, since)
+            meta = odata.get_table_metadata(sap_table)
+            return {"meta": meta, "rows": rows, "sap_count": -1, "complete": False}, "watermark", clock
+        except SAPAuthBlocked:
+            raise
+        except Exception as exc:
+            if sap_guard.status().get("failures"):
+                raise   # a login failure: do not add a second attempt with the full read
+            logger.warning(f"[DELTA] {sap_table}: watermark pull failed ({exc}); full read this poll")
+
+    try:
+        clock = rfc.sap_clock()
+    except SAPAuthBlocked:
+        raise
+    except Exception as exc:
+        if sap_guard.status().get("failures"):
+            raise
+        logger.warning(f"[DELTA] {sap_table}: SAP clock not available ({exc}); watermark not moved")
+        clock = None
+    return odata.fetch_records(sap_table, quiet=True), "full", clock
+
+
+def _remove_cleared_open_items(cur, bsad_spec: Sequence[Column], items: List[Tuple[str, tuple, str]]) -> int:
+    """
+    A BSAD row means the item was cleared, so it has left BSID. In watermark mode BSID polls do not see
+    rows disappear, so mark the matching active_bsid rows REMOVED right away (same BUKRS / BELNR / GJAHR /
+    BUZEI). That keeps mark_cleared() timely; the daily full compare still confirms it.
+    """
+    if "passportid" not in table_columns(cur, "active_bsid"):
+        return 0
+    idx = {c.db: i for i, c in enumerate(bsad_spec)}
+    if not all(k in idx for k in ("bukrs", "belnr", "gjahr", "buzei")):
+        return 0
+    keys = {(v[idx["bukrs"]], v[idx["belnr"]], v[idx["gjahr"]], v[idx["buzei"]]) for _, v, _ in items}
+    if not keys:
+        return 0
+    b, n, g, z = (list(col) for col in zip(*keys))
+    cur.execute("""UPDATE public.active_bsid d SET sap_status = 'REMOVED', removed_at = now()
+                   FROM unnest(%s::text[], %s::text[], %s::bigint[], %s::bigint[]) AS k(bukrs, belnr, gjahr, buzei)
+                   WHERE d.bukrs = k.bukrs AND d.belnr = k.belnr AND d.gjahr = k.gjahr AND d.buzei = k.buzei
+                     AND d.sap_status <> 'REMOVED'
+                   RETURNING d.passportid""", (b, n, g, z))
+    removed = cur.fetchall()
+    if removed:
+        logger.info(f"[DELTA] BSAD: {len(removed)} cleared item(s) marked REMOVED in active_bsid")
+    return len(removed)
+
+
 def poll_table(sap_table: str, env: Optional[str] = None, target: Optional[str] = None,
                odata: Optional[SAPODataExtractor] = None) -> Dict[str, Any]:
     """Fetches the SAP table once and applies new / changed / removed rows. Raises PipelineBusy when a poll is running."""
@@ -486,7 +574,8 @@ def poll_table(sap_table: str, env: Optional[str] = None, target: Optional[str] 
                 raise DeltaNotInitialized(
                     f"{target} is not a delta table yet - run: python cli.py delta-init {sap_table}")
 
-            snap = (odata or SAPODataExtractor()).fetch_records(sap_table, quiet=True)
+            snap, poll_mode, sap_clock = _read_sap(cur, sap_table, target, cfg, odata)
+            watermark_mode = poll_mode == "watermark"
             spec = build_spec(snap["meta"])
             _add_missing_columns(cur, target, spec, cols)
             fetched = normalise_rows(sap_table, spec, snap["rows"])
@@ -504,8 +593,9 @@ def poll_table(sap_table: str, env: Optional[str] = None, target: Optional[str] 
                 elif old[1] == "REMOVED":
                     back_keys.append(k)
 
+            # watermark pulls only see changed rows: rows that left SAP are found by the full compare
             check_removed = snap["complete"] and (fetched or not existing)
-            if not check_removed and existing:
+            if not check_removed and existing and not watermark_mode:
                 logger.warning(f"[DELTA] {sap_table}: incomplete snapshot ({len(fetched)} of {snap['sap_count']} rows) "
                                "- removal check skipped this poll")
             missing_keys = [k for k, (_, st) in existing.items() if k not in fetched and st != "REMOVED"] \
@@ -531,14 +621,23 @@ def poll_table(sap_table: str, env: Optional[str] = None, target: Optional[str] 
                                 RETURNING passportid""", (missing_keys, cfg["missing_polls"]))
                 removed = [r[0] for r in cur.fetchall()]
 
+            cleared_open = 0
+            if watermark_mode and sap_table == "BSAD" and (new_items or changed_items):
+                cleared_open = _remove_cleared_open_items(cur, spec, new_items + changed_items)
+
             cur.execute(f"SELECT count(*) FROM public.{q(target)} WHERE sap_status <> 'REMOVED'")
             active = cur.fetchone()[0]
             cur.execute(f"SELECT count(*) FROM public.{q(target)} WHERE ingestion_status = 'PENDING'")
             pending = cur.fetchone()[0]
+            extra: Dict[str, Any] = {"poll_mode": poll_mode}
+            if sap_clock is not None:
+                extra["watermark"] = sap_clock          # next pull starts here (minus overlap)
+            if not watermark_mode:
+                extra["last_full_at"] = NOW
             _save_state(cur, target, sap_table, last_poll_at=NOW, last_success_at=NOW,
                         sap_count=snap["sap_count"], fetched_rows=len(fetched), db_active_count=active,
                         last_new=len(new_items), last_changed=len(changed_items), last_removed=len(removed),
-                        last_error=None)
+                        last_error=None, **extra)
             conn.commit()
         except PipelineBusy:
             conn.rollback()
@@ -568,8 +667,12 @@ def poll_table(sap_table: str, env: Optional[str] = None, target: Optional[str] 
         "removed": len(removed),
         "pending_queue": pending,
         "new_passportids": passports[:20],
+        "poll_mode": poll_mode,
+        "watermark": sap_clock.isoformat(sep=" ") if sap_clock else None,
         "elapsed_seconds": round(time.time() - start, 2),
     }
+    if cleared_open:
+        res["bsid_cleared_removed"] = cleared_open
     if snap["sap_count"] >= 0 and active != snap["sap_count"] and snap["complete"]:
         res["reconciliation_warning"] = f"SAP has {snap['sap_count']} rows, DB has {active} active rows"
     if new_items or changed_items or removed:
@@ -682,13 +785,14 @@ def status(env: Optional[str] = None, runs: int = 10) -> Dict[str, Any]:
                 cur.execute(f"SELECT ingestion_status, count(*) FROM public.{q(target)} GROUP BY 1")
                 info["ingestion_status"] = dict(cur.fetchall())
             cur.execute(f"""SELECT last_poll_at, last_success_at, sap_count, fetched_rows, db_active_count,
-                                   last_new, last_changed, last_removed, last_error
+                                   last_new, last_changed, last_removed, last_error,
+                                   poll_mode, watermark, last_full_at
                             FROM public.{STATE_TABLE} WHERE target_table = %s""", (target,))
             row = cur.fetchone()
             if row:
                 info["state"] = dict(zip(["last_poll_at", "last_success_at", "sap_count", "fetched_rows",
                                           "db_active_count", "last_new", "last_changed", "last_removed",
-                                          "last_error"], row))
+                                          "last_error", "poll_mode", "watermark_sap_time", "last_full_at"], row))
             tables[t] = info
         return {"status": "success", "tables": tables, "runs": recent_runs(cur, runs)}
     finally:

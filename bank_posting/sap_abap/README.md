@@ -110,6 +110,26 @@ DataTwin invoice number.
 whose field status requires them (DPDL 10601012: SBIDL / SBIM) fail with "Make an entry in mandatory field
 House Bank" without them. Existing callers are not affected.
 
+## Z_BANK_POST and Z_CUST_CLEAR (two-step flow, 2026-12-01)
+
+Same function group `ZBANK_POST`, RFC-enabled, `$TMP`. Created and activated via ADT on 2026-12-01.
+Sources: [Z_BANK_POST.abap](Z_BANK_POST.abap), [Z_CUST_CLEAR.abap](Z_CUST_CLEAR.abap).
+
+`Z_BANK_POST` posts a bank receipt **without clearing** (FB01, `POSTING_INTERFACE_DOCUMENT`):
+line 1 key 40 bank G/L (debit), line 2 key 15 customer (credit, stays open on account).
+`IV_UTR` = header reference (`BKPF-XBLNR`) and duplicate check; `IV_ZUONR` = assignment on both lines.
+`IV_SIMULATE = X` runs the FB01 checks only. `EV_STATUS`: `S` posted, `V` simulation passed,
+`D` UTR already posted (`EV_BELNR` = that document), `E` error.
+
+`Z_CUST_CLEAR` clears open items that are already posted (FB05 `UMBUCHNG`, `POSTING_INTERFACE_CLEARING`):
+`IV_DOCS` = document numbers (payment + invoices), comma separated. Every document must be open for the
+customer in `IV_WAERS` and the balance must be 0, else `E` and nothing is posted. SAP creates a clearing
+document only (`IV_BLART`, default `AB`). `EV_STATUS`: `S` cleared (`EV_CLEARED` items), `W` clearing
+document posted but not every item found cleared, `E` error.
+
+Tested 2026-12-01: `Z_BANK_POST` simulation DAT1 / 30000001 / G/L 24520000 / 2,102,760 INR → `V`;
+`Z_CUST_CLEAR` with 1900000030 + 4800000038 (not balanced) → `E` "Not a full match", nothing posted.
+
 ## Authorisation for the calling user
 
 `S_RFC` (function group `ZBANK_POST`), `S_TCODE` FB05,

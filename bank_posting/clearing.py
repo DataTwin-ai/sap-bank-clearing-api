@@ -13,8 +13,12 @@ Steps (POST /api/clearing/post):
        clearing column exists (when update_db is true).
     4. SAP checks (BSID / BSAD via ZGENERIC_DATA_SRV): every invoice is an open item
        of the customer, same currency, open amount = invoice amount.
-    5. dry_run = false: RFC Z_BANK_POST_CLEAR_MULTI posts the bank line (Dr bank G/L)
-       and clears every invoice in one FB05 document. Posting document = clearing document.
+    5. dry_run = false:
+       - bank receipt not in SAP yet: RFC Z_BANK_POST_CLEAR_MULTI posts the bank line (Dr bank G/L)
+         and clears every invoice in one FB05 document. Posting document = clearing document.
+       - bank receipt already posted on account (POST /api/bank/post with clear = false, found by
+         payment_doc / active_bs.documentid / SAP open credit with XBLNR = UTR): RFC Z_CUST_CLEAR
+         clears that payment against the invoices (no new line items, clearing document only).
     6. update_db = true: active_cnx.<cnx_clearing_column> = clearing document,
        on every row of the connection where the column is still empty.
 
@@ -235,7 +239,8 @@ def fill_from_connection(item: Dict[str, Any], cnx: Dict[str, Any], match_by: st
     return filled, errs
 
 
-def validate_clearing(item: Dict[str, Any], match_by: str) -> List[str]:
+def validate_clearing(item: Dict[str, Any], match_by: str, posting: bool = True) -> List[str]:
+    """posting = False: the bank receipt is already in SAP (clear only), so no bank G/L is needed."""
     errs: List[str] = []
     if item["posting_date"] is None:
         errs.append(f"Invalid/missing posting date: '{_text(item['posting_date_raw'])}'")
@@ -247,7 +252,7 @@ def validate_clearing(item: Dict[str, Any], match_by: str) -> List[str]:
         errs.append(f"Invalid currency: '{item['currency']}'")
     if not item["customer"]:
         errs.append("Customer is missing")
-    if not item["bank_gl"]:
+    if posting and not item["bank_gl"]:
         errs.append("Bank G/L account is missing")
     if item["amount"] is None or item["amount"] <= 0:
         errs.append(f"Invalid bank amount: '{_text(item['amount_raw'])}'")
@@ -341,6 +346,78 @@ def check_invoices_in_sap(item: Dict[str, Any], index: OpenItemIndex, match_by: 
 
 
 # ---------------------------------------------------------------------------
+# Bank receipt already posted on account (two-step flow)
+# ---------------------------------------------------------------------------
+def bank_document_id(org_id: str, utr: str, env: Optional[str] = None) -> Optional[str]:
+    """active_bs.documentid of the bank row with this UTR (set by POST /api/bank/post, clear = false)."""
+    if not utr:
+        return None
+    conn = _connect(env)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT documentid FROM public.active_bs WHERE orgid = %s AND transactiontype = 'Bank' "
+                "AND upper(trim(transactionref)) = upper(trim(%s)) AND coalesce(documentid, '') <> ''",
+                (org_id, utr),
+            )
+            docs = [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    return docs[0] if len(docs) == 1 else None
+
+
+def find_posted_payment(item: Dict[str, Any], index: OpenItemIndex, requested: Optional[str],
+                        log: str) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """
+    The SAP payment document of this bank receipt, when it was posted on account earlier:
+    request payment_doc > active_bs.documentid (by UTR) > open customer credit in SAP with XBLNR = UTR.
+    Returns ({belnr, gjahr, amount, source}, errors); (None, []) = not posted yet (post + clear now).
+    """
+    bukrs, kunnr, utr = item["company_code"], item["customer"], item["utr"]
+    doc, source = (alpha(requested), "request payment_doc") if _text(requested) else (None, None)
+    if not doc and utr:
+        try:
+            db_doc = bank_document_id(item["org_id"], utr)
+        except Exception as e:
+            db_doc = None
+            logger.warning(f"{log}: active_bs.documentid lookup failed: {e}")
+        if db_doc:
+            doc, source = alpha(db_doc), f"active_bs.documentid (UTR {utr})"
+    rows = [r for r in index.rows
+            if str(r.get("bukrs", "")).upper() == bukrs and alpha(r.get("kunnr")) == kunnr
+            and str(r.get("shkzg")) == "H"]
+    if not doc and utr:
+        hits = sorted({alpha(r.get("belnr")) for r in rows
+                       if _text(r.get("xblnr")).upper() == utr.upper() or _text(r.get("zuonr")).upper() == utr.upper()})
+        if len(hits) == 1:
+            doc, source = hits[0], f"SAP open customer credit with reference {utr}"
+        elif len(hits) > 1:
+            return None, [f"Several open payments in SAP with reference {utr} ({', '.join(hits)}): send payment_doc"]
+    if not doc:
+        return None, []
+
+    lines = [r for r in rows if alpha(r.get("belnr")) == doc]
+    if not lines:
+        cleared = [r for r in (index.cleared or []) if alpha(r.get("belnr")) == doc
+                   and str(r.get("bukrs", "")).upper() == bukrs]
+        if cleared:
+            c = cleared[0]
+            return None, [f"Payment {doc} ({source}) is already cleared in SAP by "
+                          f"{_text(c.get('augbl'))} on {_text(c.get('augdt'))}"]
+        return None, [f"Payment {doc} ({source}) is not an open credit of customer {kunnr} in {bukrs} in SAP"]
+    amount = sum((Decimal(str(r.get("wrbtr") or 0)) for r in lines), Decimal("0")).quantize(Decimal("0.01"))
+    errs = []
+    currencies = {_text(r.get("waers")).upper() for r in lines}
+    if currencies != {item["currency"]}:
+        errs.append(f"Payment {doc} is in {', '.join(sorted(currencies))}, request {item['currency']}")
+    if item["amount"] is not None and amount != item["amount"]:
+        errs.append(f"Payment {doc} open amount in SAP {amount}, bank amount {item['amount']}")
+    payment = {"belnr": doc, "gjahr": _text(lines[0].get("gjahr")), "amount": float(amount), "source": source}
+    logger.info(f"{log}: bank receipt already in SAP: payment {doc} ({source}), open {amount}")
+    return payment, errs
+
+
+# ---------------------------------------------------------------------------
 # SAP posting (RFC Z_BANK_POST_CLEAR_MULTI)
 # ---------------------------------------------------------------------------
 class SAPClearingClient(SAPBankPostingClient):
@@ -381,6 +458,36 @@ class SAPClearingClient(SAPBankPostingClient):
         return {
             "Status": out.get("EV_STATUS"),
             "Belnr": out.get("EV_BELNR") or None,
+            "Gjahr": out.get("EV_GJAHR") if out.get("EV_GJAHR") not in ("", "0000") else None,
+            "Augbl": out.get("EV_AUGBL") or None,
+            "Augdt": augdt if augdt and not augdt.startswith("0000") else None,
+            "Cleared": int(out.get("EV_CLEARED") or 0),
+            "Message": out.get("EV_MESSAGE"),
+        }
+
+
+    def clear_only(self, item: Dict[str, Any], docs: List[str], fm: str, doc_type: str) -> Dict[str, Any]:
+        """Clears open items already in SAP (payment + invoices) with RFC Z_CUST_CLEAR."""
+        params = {
+            "IV_BUKRS": item["company_code"],
+            "IV_KUNNR": item["customer"],
+            "IV_BUDAT": item["posting_date"].isoformat() if item["posting_date"] else None,
+            "IV_BLDAT": item["doc_date"].isoformat() if item["doc_date"] else None,
+            "IV_BLART": doc_type,
+            "IV_MONAT": item["period"],
+            "IV_WAERS": item["currency"],
+            "IV_DOCS": ",".join(docs),
+            "IV_BKTXT": f"{item['connection_id']} {item['utr']}".strip()[:25],
+        }
+        try:
+            resp = self._call(fm, params)
+        except Exception as e:
+            return {"Status": "E", "Message": str(e)}
+        out = {el.tag: (el.text or "").strip() for el in resp}
+        augdt = out.get("EV_AUGDT", "")
+        return {
+            "Status": out.get("EV_STATUS"),
+            "Belnr": None,
             "Gjahr": out.get("EV_GJAHR") if out.get("EV_GJAHR") not in ("", "0000") else None,
             "Augbl": out.get("EV_AUGBL") or None,
             "Augdt": augdt if augdt and not augdt.startswith("0000") else None,
@@ -571,8 +678,16 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
         logger.info(f"{log}: company {item['company_code'] or '-'} ({company_from or 'request/config'}), "
                     f"customer {item['customer'] or '-'} ({customer_from or 'request'}), from config: {from_config or '-'}")
 
+    # 3b. bank receipt already posted on account (POST /api/bank/post, clear = false)?
+    payment: Optional[Dict[str, Any]] = None
+    if item["company_code"] and item["customer"]:
+        payment, pay_errs = find_posted_payment(item, sap_index(), payload.get("payment_doc"), log)
+        errs.extend(pay_errs)
+    elif _text(payload.get("payment_doc")):
+        errs.append("payment_doc given, but company code / customer are not known")
+
     # 4. format + amounts
-    errs.extend(validate_clearing(item, match_by))
+    errs.extend(validate_clearing(item, match_by, posting=payment is None))
     if item["utr"] and 16 < len(item["utr"]) <= 18:
         warnings.append(
             f"UTR '{item['utr']}' is longer than 16 characters: saved in the assignment (ZUONR) only, "
@@ -591,13 +706,24 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
     sap_status = "skipped (dry_run)" if dry_run else ("skipped (invalid)" if errs else None)
     posted: Dict[str, Any] = {}
 
-    # 4. post + clear
+    # 4. post + clear (or clear only when the bank receipt is already in SAP)
     if not dry_run and not errs:
         client = SAPClearingClient(cfg)
+        if payment:
+            client.fm = cfg["clear_only_rfc_function"]
         ok, msg = client.available()
         if not ok:
             logger.warning(f"{log}: {msg}")
             result, message, sap_status = "NOT_POSTED", msg, msg
+        elif payment:
+            sap_status = "ok"
+            docs = [payment["belnr"]] + sorted({alpha(o["belnr"]) for inv in item["invoices"]
+                                                for o in inv.get("open_items", []) if o.get("belnr")})
+            logger.info(f"{log}: CLEARING in SAP ({client.fm}) payment {payment['belnr']} with {docs[1:]}")
+            posted = client.clear_only(item, docs, client.fm, cfg["clearing_doc_type"])
+            result = {"S": "SUCCESS", "W": "POSTED_NOT_CLEARED"}.get(posted.get("Status"), "ERROR")
+            message = posted.get("Message") or ("Cleared" if result == "SUCCESS" else "Unknown SAP error")
+            logger.info(f"{log} SAP: {result} clearing={posted.get('Augbl')} cleared={posted.get('Cleared')} - {message}")
         else:
             sap_status = "ok"
             logger.info(f"{log}: POSTING in SAP ({client.fm}) amount={item['amount']} {item['currency']} "
@@ -634,6 +760,8 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
         "org_id": item["org_id"],
         "connection_id": item["connection_id"],
         "match_by": match_by,
+        "mode": "clear_only" if payment else "post_and_clear",
+        **({"payment": payment} if payment else {}),
         "company_code": item["company_code"],
         "customer": item["customer"],
         "bank_gl": item["bank_gl"],

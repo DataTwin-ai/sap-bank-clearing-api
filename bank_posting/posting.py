@@ -80,6 +80,10 @@ def load_bank_config() -> Dict[str, str]:
         "rfc_function": sec.get("rfc_function", "Z_BANK_POST_CLEAR"),
         # connection clearing (POST /api/clearing/post): one bank receipt, several invoices
         "clearing_rfc_function": sec.get("clearing_rfc_function", "Z_BANK_POST_CLEAR_MULTI"),
+        # two-step flow: bank receipt posted on account (clear = false), cleared later after the match
+        "post_only_rfc_function": sec.get("post_only_rfc_function", "Z_BANK_POST"),
+        "clear_only_rfc_function": sec.get("clear_only_rfc_function", "Z_CUST_CLEAR"),
+        "clearing_doc_type": sec.get("clearing_doc_type", "AB").strip().upper(),
         "cnx_clearing_column": sec.get("cnx_clearing_column", "clearingdocid").strip().lower(),
         # BELNR = SAP document number from active_bt3i.documentid (set by /api/invoice/post)
         "clearing_match_by": sec.get("clearing_match_by", "BELNR").strip().upper(),
@@ -627,7 +631,8 @@ def normalise(raw: Dict[str, Any], defaults: Dict[str, str]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
-def validate(item: Dict[str, Any]) -> List[str]:
+def validate(item: Dict[str, Any], clear: bool = True) -> List[str]:
+    """clear = False (post on account): no invoice needed, the UTR is (it links active_bs)."""
     errs = []
     if item["doc_date"] is None:
         errs.append(f"Invalid/missing document date: '{_text(item['doc_date_raw'])}'")
@@ -655,8 +660,10 @@ def validate(item: Dict[str, Any]) -> List[str]:
         )
     if item["cust_amount_raw"] is not None and item["cust_amount"] is None:
         errs.append(f"Invalid customer amount: '{_text(item['cust_amount_raw'])}'")
-    if not item["invoice_ref"]:
+    if clear and not item["invoice_ref"]:
         errs.append("Invoice reference is missing - nothing to clear")
+    if not clear and not item["utr"]:
+        errs.append("UTR / bank reference is missing: it links the SAP document to active_bs")
     # SAP header reference (XBLNR) holds 16 characters. A 17-18 character UTR (e.g. PHDFCH01086920604)
     # is not sent to SAP as reference (no SAP duplicate check by UTR) but still links active_bs.transactionref.
     if len(item["utr"]) > 18:
@@ -1049,6 +1056,43 @@ class SAPBankPostingClient:
         except Exception as e:
             return False, f"SAP function {self.fm} not available: {e}"
 
+    def post_only(self, item: Dict[str, Any], fm: str, simulate: bool = False) -> Dict[str, Any]:
+        """Bank receipt posted on account (RFC Z_BANK_POST): the customer credit stays open, nothing cleared."""
+        def d(v: Optional[date]) -> Optional[str]:
+            return v.isoformat() if v else None
+
+        params = {
+            "IV_BUKRS": item["company_code"],
+            "IV_KUNNR": item["customer"],
+            "IV_BLDAT": d(item["doc_date"]),
+            "IV_BUDAT": d(item["posting_date"]),
+            "IV_VALUT": d(item["value_date"]),
+            "IV_BLART": item["doc_type"],
+            "IV_MONAT": item["period"],
+            "IV_WAERS": item["currency"],
+            "IV_HKONT": item["bank_gl"],
+            "IV_WRBTR": str(item["amount"]),
+            "IV_UTR": item["utr"] if len(item["utr"]) <= 16 else None,
+            # assignment: the UTR when it does not fit the reference (XBLNR, 16), else the expected
+            # invoice, else the UTR - so the clearing step finds the payment in SAP by UTR
+            "IV_ZUONR": ((item["utr"] if len(item["utr"]) > 16 else item["invoice_ref"]) or item["utr"])[:18] or None,
+            "IV_SGTXT": item["item_text"],
+            "IV_HBKID": item.get("house_bank") or None,
+            "IV_HKTID": item.get("house_bank_account") or None,
+            "IV_SIMULATE": "X" if simulate else None,
+        }
+        try:
+            resp = self._call(fm, params)
+        except Exception as e:
+            return {"Status": "E", "Message": str(e)}
+        out = {el.tag: (el.text or "").strip() for el in resp}
+        return {
+            "Status": out.get("EV_STATUS"),
+            "Belnr": out.get("EV_BELNR") or None,
+            "Gjahr": out.get("EV_GJAHR") if out.get("EV_GJAHR") not in ("", "0000") else None,
+            "Message": out.get("EV_MESSAGE"),
+        }
+
     def post(self, item_id: str, item: Dict[str, Any], match_by: str) -> Dict[str, Any]:
         def d(v: Optional[date]) -> Optional[str]:
             return v.isoformat() if v else None
@@ -1101,7 +1145,13 @@ def process_bank_posting(
     tenant_id: Optional[str] = None,
     org_id: Optional[str] = None,
     sheet_rows: Optional[List[tuple]] = None,
+    clear: bool = True,
 ) -> Dict[str, Any]:
+    """
+    clear = True : post the bank receipt and clear the invoice in one SAP document (Z_BANK_POST_CLEAR).
+    clear = False: post the bank receipt on account only (Z_BANK_POST); the invoice stays open and is
+                   cleared later by POST /api/clearing/post once the match is complete.
+    """
     cfg = load_bank_config()
     do_check = (
         cfg["check_open_items"]
@@ -1127,7 +1177,7 @@ def process_bank_posting(
 
     batch_id = f"BNK{datetime.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:4].upper()}"
     logger.info(
-        f"[BANK POST] {batch_id}: {len(raw_items)} row(s), dry_run={dry_run}, match_by={match_by}"
+        f"[BANK POST] {batch_id}: {len(raw_items)} row(s), dry_run={dry_run}, match_by={match_by}, clear={clear}"
     )
 
     sap_tables, ignored_tables = configured_sap_tables()
@@ -1169,7 +1219,7 @@ def process_bank_posting(
         if _blank(raw.get("company_code")) and ref:
             b = k = note = None
             if index is not None:
-                b, k, note = resolve_company(index, [(ref, parse_amount(raw.get("amount")))], match_by,
+                b, k, note = resolve_company(index, [(ref, parse_amount(raw.get("amount")) if clear else None)], match_by,
                                              alpha(raw.get("customer")) or None)
             if b:
                 raw["company_code"] = b
@@ -1209,8 +1259,9 @@ def process_bank_posting(
         if resolved:
             logger.info(f"[BANK POST] {batch_id} row {raw.get('row')}: " + "; ".join(resolved))
         item = normalise(raw, cfg)
-        errs = row_errs + validate(item)
-        key = (item["company_code"], item["customer"], item["invoice_ref"].upper())
+        errs = row_errs + validate(item, clear)
+        key = (item["company_code"], item["customer"],
+               item["invoice_ref"].upper() if clear else "UTR:" + item["utr"].upper())
         if not errs and key in seen:
             errs.append(
                 "Duplicate row in this batch for the same company/customer/invoice"
@@ -1218,7 +1269,7 @@ def process_bank_posting(
         seen.add(key)
 
         extra: Dict[str, Any] = {}
-        if not errs and index is not None:
+        if not errs and index is not None and clear:
             oi_errs, extra = check_open_items(item, index, match_by)
             errs.extend(oi_errs)
 
@@ -1250,14 +1301,43 @@ def process_bank_posting(
             prepared.append((item, res))
 
     sap_status = "skipped (dry_run)" if dry_run else None
+    if dry_run and not clear and prepared:
+        # SAP checks the posting (FB01 simulation): nothing is saved
+        client = SAPBankPostingClient(cfg)
+        client.fm = cfg["post_only_rfc_function"]
+        ok, msg = client.available()
+        sap_status = "simulated (nothing posted)" if ok else f"not simulated: {msg}"
+        for item, res in (prepared if ok else []):
+            d = client.post_only(item, client.fm, simulate=True)
+            res["sap_simulation"] = d.get("Message")
+            if d.get("Status") not in ("V", "D"):
+                res["status"] = "INVALID"
+                res["message"] = f"SAP simulation: {d.get('Message')}"
+            elif d.get("Status") == "D":
+                res.setdefault("warnings", []).append(d.get("Message"))
     if not dry_run and prepared:
         client = SAPBankPostingClient(cfg)
+        if not clear:
+            client.fm = cfg["post_only_rfc_function"]
         ok, msg = client.available()
         if not ok:
             sap_status = msg
             for _, res in prepared:
                 res["status"] = "NOT_POSTED"
                 res["message"] = msg
+        elif not clear:
+            sap_status = "ok"
+            for item, res in prepared:
+                d = client.post_only(item, client.fm)
+                st = d.get("Status")
+                res.update({
+                    # D: this UTR is already posted in SAP; its document is returned (and linked) again
+                    "status": {"S": "POSTED", "D": "ALREADY_POSTED"}.get(st, "ERROR"),
+                    "document_no": d.get("Belnr") if st in ("S", "D") else None,
+                    "fiscal_year": d.get("Gjahr") if st in ("S", "D") else None,
+                    "message": d.get("Message") or ("Posted" if st == "S" else "Unknown SAP error"),
+                })
+                logger.info(f"[BANK POST] row {res['row']}: {res['status']} {res['document_no']} - {res['message']}")
         else:
             sap_status = "ok"
             for n, (item, res) in enumerate(prepared, start=1):
@@ -1282,10 +1362,13 @@ def process_bank_posting(
                 )
 
     # Write SAP document number back to active_bt3i / active_bs (documentid)
+    # clear = False: only the bank row (active_bs, by UTR); the invoice is not paid yet.
     db_update: Dict[str, Any] = {"skipped": "dry_run" if dry_run else "disabled"}
     if not dry_run and update_db:
         posted = []
         for r in results:
+            if r["status"] in ("POSTED", "ALREADY_POSTED") and r["document_no"] and r.get("utr"):
+                posted.append({"assignment": r["utr"], "document_no": r["document_no"]})
             if r["status"] in ("SUCCESS", "POSTED_NOT_CLEARED") and r["document_no"]:
                 if r.get("invoice_ref"):
                     posted.append(
@@ -1302,7 +1385,7 @@ def process_bank_posting(
             try:
                 from bank_posting.document_link import link_document_ids
 
-                db_update = link_document_ids(posted, org_id=org_id)
+                db_update = link_document_ids(posted, org_id=org_id, invoices=clear)
             except Exception as e:
                 logger.error(f"[BANK POST] documentid update failed: {e}")
                 db_update = {"error": str(e)}
@@ -1317,6 +1400,7 @@ def process_bank_posting(
         "status": "completed",
         "batch_id": batch_id,
         "dry_run": dry_run,
+        "clear": clear,
         "match_by": match_by,
         "source": file_path or "json",
         "from_config": from_config,
@@ -1345,6 +1429,7 @@ def process_request(
     tenant_id: Optional[str] = None,
     org_id: Optional[str] = None,
     company_code: Optional[str] = None,
+    clear: bool = True,
 ) -> Dict[str, Any]:
     """
     file_type: "bank" (F-30 receipt + clearing) or "invoice" (FB70 invoice validation).
@@ -1395,6 +1480,7 @@ def process_request(
         tenant_id=tenant_id,
         org_id=org_id,
         sheet_rows=rows,
+        clear=clear,
     )
     return {"file_type": "bank", **res}
 

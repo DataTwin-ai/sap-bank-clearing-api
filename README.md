@@ -59,16 +59,27 @@ Request body for `POST /api/bank/post` (send **either** `items` **or** `file_pat
 | `check_open_items` | from config | Validate against live SAP BSID before posting |
 | `update_db` | `true` | Write document numbers to `active_bt3i` / `active_bs` |
 
-Values a row (or the Excel file) leaves empty are filled in this order:
+Values a row (or the Excel file) leaves empty are filled from SAP; config.ini is only the last fallback:
 
 | Value | 1st | 2nd | 3rd | 4th |
 |---|---|---|---|---|
 | `company_code`, `customer` | request / Excel | SAP open item of the invoice (BSID) | DataTwin table | `[org:<org_id>]` |
 | `currency` | request / Excel `WAERS` | currency of the open invoice in SAP (BSID `WAERS`) | `[company:<bukrs>]` | |
-| `bank_gl` | request / Excel `NEWKO_2` / `HKONT` | SAP house bank account whose number is `bank_account` (Excel `BANKN`, T012K `BANKN` → `HKONT`) | `[company:<bukrs>] bank_gl` | the company's only SAP house bank account (T012K) |
+| `bank_gl` | request / Excel `NEWKO_2` / `HKONT` | SAP house bank account whose number is `bank_account` (Excel `BANKN`, T012K) | SAP: bank G/L of the latest earlier bank receipt (DZ, key 40, BSIS) of the customer, else of the company; then the company's only house bank account (T012K) | `[company:<bukrs>] bank_gl` |
+| `value_date` | request | posting date, when SAP's latest posting on that bank G/L has a value date | `value_date_required` in config | |
 
-An unknown `bank_account` makes the row INVALID. A company code with no house bank account in SAP (e.g. DAT1)
-needs `bank_gl` in the request or in `[company:<bukrs>]`. `POST /api/clearing/post` uses the same order.
+An unknown `bank_account` makes the row INVALID. `POST /api/clearing/post` uses the same order.
+
+`POST /api/invoice/post` (new invoice, not in SAP yet):
+
+| Value | 1st | 2nd | 3rd | 4th |
+|---|---|---|---|---|
+| `customer` | request / Excel `ACCNT` | SAP customer whose master name (KNA1) = the invoice's customer name in `active_bt3i` | `[customers:<org_id>]` | |
+| `company_code` | request / Excel `BUKRS` | `active_bt3i.bukrs` | the only company code the customer is created in (KNB1) | `[org:<org_id>]` |
+| `currency` | request / Excel `WAERS` | `active_bt3i.currency` | company code currency (T001) | config |
+| `gl_account` (+ tax code) | request / Excel `HKONT` | SAP: revenue G/L of the latest earlier invoice (DR, BSIS) of the customer, else of the company | config | |
+
+The response says where each value came from (`resolved`, `from_sap`, `*_from`, `from_config`).
 
 ### Authorization
 

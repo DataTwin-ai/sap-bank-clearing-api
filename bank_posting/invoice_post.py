@@ -150,13 +150,15 @@ def bt3i_invoice_info(org_id: str, refs: List[str], env: Optional[str] = None) -
                 "SELECT upper(trim(documentnumber)), "
                 "       array_remove(array_agg(DISTINCT nullif(trim(documentid), '')), NULL), "
                 "       array_remove(array_agg(DISTINCT nullif(trim(sendername), '')), NULL), "
-                "       array_remove(array_agg(DISTINCT nullif(trim(bukrs::text), '')), NULL) "
+                "       array_remove(array_agg(DISTINCT nullif(trim(bukrs::text), '')), NULL), "
+                "       array_remove(array_agg(DISTINCT nullif(upper(trim(currency)), '')), NULL) "
                 "FROM public.active_bt3i "
                 "WHERE orgid = %s AND transactiontype = 'Invoice' AND upper(trim(documentnumber)) = ANY(%s) "
                 "GROUP BY 1",
                 (org_id, [r.upper() for r in refs]),
             )
-            return {r[0]: {"ids": list(r[1] or []), "names": list(r[2] or []), "bukrs": list(r[3] or [])}
+            return {r[0]: {"ids": list(r[1] or []), "names": list(r[2] or []), "bukrs": list(r[3] or []),
+                           "currency": list(r[4] or [])}
                     for r in cur.fetchall()}
     finally:
         conn.close()
@@ -244,93 +246,123 @@ def process_invoice_post(payload: Dict[str, Any], dry_run: bool = False, update_
         raise RuntimeError(f"Could not read active_bt3i: {e}") from e
     linked_ids = {k: v["ids"] for k, v in bt3i.items()}
 
-    # Per item: company code = item / Excel > request > active_bt3i.bukrs (SAP extraction) > [org:<org_id>];
-    # revenue G/L (+ its tax code) = item / Excel > request > SAP (latest earlier invoice of the customer,
-    #   else of the company) > [company:<bukrs>] > [org:<org_id>];
-    # tax code, currency, document type = item / Excel > request > [company:<bukrs>] > [org:<org_id>]
+    # SAP is read once per request: customers (KNA1 / KNB1), customer items (BSID / BSAD);
+    # G/L items (BSIS) and company codes (T001) when needed.
+    try:
+        index: Optional[SAPInvoiceIndex] = SAPInvoiceIndex()
+    except Exception as e:
+        raise RuntimeError(f"Could not read customers / invoices from SAP: {e}") from e
+
+    # Per item, the first source that has the value:
+    #   customer     item / Excel > request > SAP customer whose master name (KNA1) = the invoice's
+    #                customer name in active_bt3i > config [customers:<org_id>]
+    #   company code item / Excel > request > active_bt3i.bukrs > the only company code the customer
+    #                is created in (KNB1) > config [org:<org_id>]
+    #   currency     item / Excel > request > active_bt3i currency > company code currency (T001) > config
+    #   revenue G/L  item / Excel > request > SAP: latest earlier invoice of the customer, else of the
+    #                company (its tax code too) > config
+    #   tax code, document type, dates: item / Excel > request > config
     keys = ("company_code", "customer", "gl_account", "tax_code", "currency",
             "doc_date", "posting_date", "baseline_date", "period", "doc_type")
     from_config_set = set()
     items = []
     for n, r in enumerate(raw_items, start=1):
         r = {**r, "row": r.get("row", n)}
+        info = bt3i.get(_text(r.get("invoice_ref")).upper(), {})
+
+        customer = _text(r.get("customer")) or _text(payload.get("customer"))
+        customer_note = None
+        if not customer:
+            names = info.get("names", [])
+            if len(names) == 1:
+                k, customer_note = index.customer_by_name(names[0])
+                if k:
+                    customer = k
+                else:
+                    sap_no = sap_customer_for(org_id, names[0])
+                    if sap_no:
+                        customer = alpha(sap_no)
+                        customer_note = f"customer {customer.lstrip('0')} from config [customers:{org_id}] for '{names[0]}'"
+            elif len(names) > 1:
+                customer_note = f"Invoice has several customer names in active_bt3i ({', '.join(names)}): send 'customer'"
+
         company = _text(r.get("company_code")) or _text(payload.get("company_code"))
         company_note = None
         if not company:
-            codes = bt3i.get(_text(r.get("invoice_ref")).upper(), {}).get("bukrs", [])
+            codes = info.get("bukrs", [])
             if len(codes) == 1:
-                company = codes[0]
-                company_note = f"company code {company} from active_bt3i"
+                company, company_note = codes[0], f"company code {codes[0]} from active_bt3i"
+            elif customer:
+                codes = index.customer_company_codes(alpha(customer))
+                if len(codes) == 1:
+                    company = codes[0]
+                    company_note = (f"company code {company} from SAP: customer {alpha(customer).lstrip('0')} "
+                                    f"is created only in {company} (KNB1)")
+                elif codes:
+                    company_note = (f"customer {alpha(customer).lstrip('0')} is in several company codes "
+                                    f"({', '.join(codes)}): send 'company_code'")
+        company = company.upper()
+
+        currency = _text(r.get("currency")) or _text(payload.get("currency"))
+        currency_note = None
+        if not currency:
+            curs = info.get("currency", [])
+            if len(curs) == 1:
+                currency, currency_note = curs[0], f"currency {curs[0]} from active_bt3i"
+            elif company and index.company_currency(company):
+                currency = index.company_currency(company)
+                currency_note = f"currency {currency} from SAP: company code currency of {company} (T001)"
+
+        resolved = {"customer": customer, "company_code": company, "currency": currency}
         conf = sap_defaults(org_id, company)
         defaults: Dict[str, Any] = {}
         for k in keys:
             if not _blank(payload.get(k)):
                 defaults[k] = payload.get(k)
-            elif k == "company_code" and company:
-                defaults[k] = company
+            elif resolved.get(k):
+                defaults[k] = resolved[k]
             elif conf.get(k):
                 defaults[k] = conf[k]
-                if _blank(r.get(k)):
+                if _blank(r.get(k)) and k != "gl_account":
                     from_config_set.add(k)
         it = normalise_invoice_post(r, defaults, cfg)
-        it["company_note"] = company_note
+        it["company_note"] = company_note if it["company_code"] == company else None
+        it["customer_note"] = customer_note
+        it["currency_note"] = currency_note
         # revenue G/L: item / request > SAP (how earlier invoices were posted) > config
         it["gl_from"] = ("request" if not (_blank(r.get("gl_account")) and _blank(payload.get("gl_account")))
                          else "config" if it["gl_account"] else None)
         it["tax_given"] = not (_blank(r.get("tax_code")) and _blank(payload.get("tax_code")))
         items.append(it)
+
+    # revenue G/L from SAP for items that did not send one
+    for i in items:
+        if i["gl_from"] == "request" or not i["company_code"] or not i["customer"]:
+            continue
+        gl, tax, note = index.revenue_gl(i["company_code"], i["customer"], i["doc_type"])
+        if gl:
+            i["gl_account"], i["gl_from"] = gl, note
+            if not i["tax_given"]:
+                i["tax_code"] = tax
+            logger.info(f"{log} row {i['row']}: {note}" + (f", tax code {tax}" if tax and not i["tax_given"] else ""))
+        elif i["gl_from"] == "config":
+            i["gl_from"] = f"config [company:{i['company_code']}] (no earlier {i['doc_type']} invoice in SAP)"
+            from_config_set.add("gl_account")
     from_config = sorted(from_config_set)
     if from_config:
         logger.info(f"{log}: from config: {', '.join(from_config)}")
-
-    # SAP customer from config.ini [customers:<org_id>] via the invoice's customer name in active_bt3i
-    for i in items:
-        i["customer_note"] = None
-        if i["customer"] or not i["invoice_ref"]:
-            continue
-        names = bt3i.get(i["invoice_ref"].upper(), {}).get("names", [])
-        if len(names) == 1:
-            sap_no = sap_customer_for(org_id, names[0])
-            if sap_no:
-                i["customer"] = alpha(sap_no)
-                i["customer_note"] = f"SAP customer {i['customer']} from config [customers:{org_id}] for '{names[0]}'"
-            else:
-                i["customer_note"] = (f"No SAP customer for '{names[0]}': add '{names[0]} = <SAP customer>' "
-                                      f"under [customers:{org_id}] in config.ini, or send 'customer'")
-        elif len(names) > 1:
-            i["customer_note"] = f"Invoice has several customer names in active_bt3i ({', '.join(names)}): send 'customer'"
 
     for i in items:
         logger.info(
             f"{log} row {i['row']} input: ref={i['invoice_ref']} company={i['company_code']} "
             f"customer={i['customer'] or '-'} amount={i['amount']} {i['currency']} gl={i['gl_account']} "
             f"tax={i['tax_code'] or '-'} doc_date={i['doc_date']} posting_date={i['posting_date']} type={i['doc_type']}"
-            + (f" | {i['customer_note']}" if i["customer_note"] else "")
+            + "".join(f" | {i[k]}" for k in ("customer_note", "company_note", "currency_note") if i.get(k))
         )
 
     results: List[Dict[str, Any]] = []
     todo: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     seen = set()
-    index: Optional[SAPInvoiceIndex] = None
-
-    # revenue G/L from SAP for items that did not send one
-    need_gl = [i for i in items if i["gl_from"] != "request" and i["company_code"] and i["customer"]]
-    if need_gl:
-        try:
-            index = SAPInvoiceIndex()
-        except Exception as e:
-            raise RuntimeError(f"Could not read customers / invoices from SAP: {e}") from e
-        for i in need_gl:
-            gl, tax, note = index.revenue_gl(i["company_code"], i["customer"], i["doc_type"])
-            if gl:
-                i["gl_account"], i["gl_from"] = gl, note
-                if not i["tax_given"]:
-                    i["tax_code"] = tax
-                logger.info(f"{log} row {i['row']}: {note}" + (f", tax code {tax}" if tax and not i["tax_given"] else ""))
-            elif i["gl_from"] == "config":
-                i["gl_from"] = f"config [company:{i['company_code']}] (no earlier {i['doc_type']} invoice in SAP)"
-        if not any((i.get("gl_from") or "").startswith("config") for i in items):
-            from_config = [k for k in from_config if k != "gl_account"]
 
     for item in items:
         errs = validate_invoice_post(item)
@@ -365,6 +397,7 @@ def process_invoice_post(payload: Dict[str, Any], dry_run: bool = False, update_
             "customer": item["customer"] or None,
             **({"customer_from": item["customer_note"]} if item["customer"] and item["customer_note"] else {}),
             **({"company_from": item["company_note"]} if item.get("company_note") else {}),
+            **({"currency_from": item["currency_note"]} if item.get("currency_note") else {}),
             "gl_account": item["gl_account"],
             **({"gl_from": item["gl_from"]} if item.get("gl_from") else {}),
             "tax_code": item["tax_code"] or None,

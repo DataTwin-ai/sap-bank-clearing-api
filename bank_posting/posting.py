@@ -1430,8 +1430,11 @@ def process_bank_posting(
                     f"[BANK POST] row {res['row']}: {res['status']} {res['document_no']} - {res['message']}"
                 )
 
-    # Write SAP document number back to active_bt3i / active_bs (documentid)
-    # clear = False: only the bank row (active_bs, by UTR); the invoice is not paid yet.
+    # Write SAP document numbers back:
+    #   active_bs.documentid   = bank receipt document (bank row with transactionref = UTR)
+    #   active_bt3i.documentid = the invoice's own SAP document (open item that was cleared), if still empty
+    #   active_cnx.clearingdocid = clearing document, on the connection whose bank row has this UTR
+    # clear = False: only the bank row (active_bs); the invoice is not paid yet.
     db_update: Dict[str, Any] = {"skipped": "dry_run" if dry_run else "disabled"}
     if not dry_run and update_db:
         posted = []
@@ -1439,13 +1442,9 @@ def process_bank_posting(
             if r["status"] in ("POSTED", "ALREADY_POSTED") and r["document_no"] and r.get("utr"):
                 posted.append({"assignment": r["utr"], "document_no": r["document_no"]})
             if r["status"] in ("SUCCESS", "POSTED_NOT_CLEARED") and r["document_no"]:
-                if r.get("invoice_ref"):
-                    posted.append(
-                        {
-                            "assignment": r["invoice_ref"],
-                            "document_no": r["document_no"],
-                        }
-                    )
+                inv_docs = sorted({_text(o.get("belnr")) for o in (r.get("open_items") or []) if _text(o.get("belnr"))})
+                if r.get("invoice_ref") and len(inv_docs) == 1:
+                    posted.append({"assignment": r["invoice_ref"], "document_no": inv_docs[0]})
                 if r.get("utr"):
                     posted.append(
                         {"assignment": r["utr"], "document_no": r["document_no"]}
@@ -1460,6 +1459,19 @@ def process_bank_posting(
                 db_update = {"error": str(e)}
         else:
             db_update = {"skipped": "no posted documents"}
+        cleared = [r for r in results if r["status"] == "SUCCESS" and r.get("clearing_doc") and r.get("utr")]
+        if cleared:
+            from bank_posting.clearing import write_clearing_doc_by_utr
+
+            cnx_updates = []
+            for r in cleared:
+                try:
+                    cnx_updates.append(write_clearing_doc_by_utr(org_id, r["utr"], r["clearing_doc"],
+                                                                 cfg["cnx_clearing_column"]))
+                except Exception as e:
+                    logger.error(f"[BANK POST] {cfg['cnx_clearing_column']} update failed for UTR {r['utr']}: {e}")
+                    cnx_updates.append({"utr": r["utr"], "error": str(e)})
+            db_update = {**db_update, "clearing_doc": cnx_updates}
 
     counts: Dict[str, int] = {}
     for r in results:

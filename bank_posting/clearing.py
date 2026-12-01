@@ -120,6 +120,40 @@ def read_connection(org_id: str, connection_id: str, column: str,
     }
 
 
+def write_clearing_doc_by_utr(org_id: str, utr: str, clearing_doc: str, column: str,
+                              env: Optional[str] = None) -> Dict[str, Any]:
+    """
+    active_cnx.<column> = clearing_doc on every row of the connection(s) whose bank row has this UTR
+    (connectingdocumentnumber), where the column is still empty. Used by POST /api/bank/post.
+    """
+    column = _check_column_name(column)
+    tbl = sql.Identifier(CNX_SCHEMA, CNX_TABLE)
+    conn = _connect(env)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL(
+                "SELECT DISTINCT documentid FROM {tbl} WHERE orgid = %s AND lower(source) = 'bank' "
+                "AND upper(trim(connectingdocumentnumber)) = upper(trim(%s))").format(tbl=tbl), (org_id, utr))
+            ids = [r[0] for r in cur.fetchall()]
+            n = 0
+            if ids:
+                cur.execute(sql.SQL(
+                    "UPDATE {tbl} SET {col} = %s WHERE orgid = %s AND documentid = ANY(%s) "
+                    "AND ({col} IS NULL OR {col} = '')").format(tbl=tbl, col=sql.Identifier(column)),
+                    (clearing_doc, org_id, ids))
+                n = cur.rowcount
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    logger.info(f"[CLEARING] {CNX_TABLE}.{column} = {clearing_doc} on {n} row(s) of {org_id} / UTR {utr} "
+                f"(connections {ids or '-'})")
+    return {"table": CNX_TABLE, "column": column, "value": clearing_doc, "utr": utr,
+            "connections": ids, "rows_updated": n}
+
+
 def write_clearing_doc(org_id: str, connection_id: str, clearing_doc: str, column: str,
                        env: Optional[str] = None) -> Dict[str, Any]:
     """active_cnx.<column> = clearing_doc on every row of the connection where it is still empty."""

@@ -798,6 +798,26 @@ class OpenItemIndex:
         v = _text(r.get("valut"))
         return bool(v) and not v.startswith("0000")
 
+    def docs_by(self, field: str, value: str, kunnr: Optional[str] = None, bukrs: Optional[str] = None,
+                cleared: bool = False) -> set:
+        """(bukrs, belnr, gjahr) of the debit customer lines whose <field> = value (open, or cleared)."""
+        key = field.lower()
+        val = alpha(value) if field == "BELNR" else _text(value).upper()
+        out = set()
+        if not val:
+            return out
+        for r in (self.cleared or []) if cleared else self.rows:
+            if str(r.get("shkzg")) != "S":
+                continue
+            if kunnr and alpha(r.get("kunnr")) != kunnr:
+                continue
+            if bukrs and str(r.get("bukrs", "")).upper() != bukrs:
+                continue
+            cand = alpha(r.get(key)) if field == "BELNR" else str(r.get(key) or "").strip().upper()
+            if cand and cand == val:
+                out.add((str(r.get("bukrs", "")).upper(), alpha(r.get("belnr")), _text(r.get("gjahr"))))
+        return out
+
     def invoice_currency(self, bukrs: str, kunnr: Optional[str], field: str, refs: List[str]) -> Optional[str]:
         """Currency (WAERS) of the open invoice(s) in SAP; None when not found or mixed."""
         key = field.lower()
@@ -978,6 +998,28 @@ def fill_bank_values_from_sap(
             row["value_date"] = row["posting_date"]
             notes.append(f"value date = posting date: the latest SAP posting on bank G/L {gl.lstrip('0')} has one")
     return err
+
+
+def detect_match_by(index: OpenItemIndex, ref: str, kunnr: Optional[str] = None,
+                    bukrs: Optional[str] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Which SAP field the invoice reference is (match_by not sent): XBLNR, BELNR or ZUONR, whichever
+    finds the open invoice in SAP (BSID); if none, whichever finds it cleared (BSAD) so the answer says so.
+    Returns (field, note, error); error when the fields point to different invoices.
+    """
+    for cleared in (False, True):
+        found = {f: index.docs_by(f, ref, kunnr, bukrs, cleared) for f in ("XBLNR", "BELNR", "ZUONR")}
+        found = {f: d for f, d in found.items() if d}
+        if not found:
+            continue
+        if len({frozenset(d) for d in found.values()}) > 1:
+            return None, None, (f"'{ref}' matches different SAP invoices by "
+                                + ", ".join(f"{f} ({', '.join(sorted(b for _, b, _ in d))})" for f, d in found.items())
+                                + ": send match_by")
+        f = next(x for x in ("XBLNR", "BELNR", "ZUONR") if x in found)
+        docs = ", ".join(sorted(f"{b}/{d}" for b, d, _ in next(iter(found.values()))))
+        return f, f"match_by {f}: '{ref}' is the SAP {f} of {'cleared' if cleared else 'open'} invoice {docs}", None
+    return None, None, None
 
 
 def check_open_items(
@@ -1238,13 +1280,16 @@ def process_bank_posting(
         raise ValueError("Provide either 'file_path' or 'items'")
 
     inferred_match_by = raw_items[0].get("_inferred_match_by") if raw_items else None
-    match_by = (match_by or inferred_match_by or cfg["default_match_by"]).upper()
+    # match_by not sent (or empty): found per row in SAP (XBLNR / BELNR / ZUONR, see detect_match_by)
+    auto_match = not _text(match_by) and not inferred_match_by and do_check
+    match_by = (_text(match_by) or inferred_match_by or cfg["default_match_by"]).upper()
     if match_by not in MATCH_FIELDS:
         raise ValueError(f"match_by must be one of {MATCH_FIELDS}")
 
     batch_id = f"BNK{datetime.now():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:4].upper()}"
     logger.info(
-        f"[BANK POST] {batch_id}: {len(raw_items)} row(s), dry_run={dry_run}, match_by={match_by}, clear={clear}"
+        f"[BANK POST] {batch_id}: {len(raw_items)} row(s), dry_run={dry_run}, "
+        f"match_by={'AUTO' if auto_match else match_by}, clear={clear}"
     )
 
     sap_tables, ignored_tables = configured_sap_tables()
@@ -1285,10 +1330,17 @@ def process_bank_posting(
         raw = dict(raw)
         resolved: List[str] = []
         ref = _text(raw.get("invoice_ref"))
+        row_mb, mb_err = match_by, None
+        if auto_match and ref and index is not None:
+            f, note, mb_err = detect_match_by(index, ref, alpha(raw.get("customer")) or None,
+                                              _text(raw.get("company_code")).upper() or None)
+            if f:
+                row_mb = f
+                resolved.append(note)
         if _blank(raw.get("company_code")) and ref:
             b = k = note = None
             if index is not None:
-                b, k, note = resolve_company(index, [(ref, parse_amount(raw.get("amount")) if clear else None)], match_by,
+                b, k, note = resolve_company(index, [(ref, parse_amount(raw.get("amount")) if clear else None)], row_mb,
                                              alpha(raw.get("customer")) or None)
             if b:
                 raw["company_code"] = b
@@ -1310,8 +1362,8 @@ def process_bank_posting(
                 from_config.append("company_code")
             defaults = sap_defaults(org_id, _text(raw.get("company_code")))
         # currency / bank G/L: SAP first, config.ini only where SAP does not tell
-        row_errs: List[str] = []
-        err = fill_bank_values_from_sap(index, raw, match_by, [ref], resolved)
+        row_errs: List[str] = [mb_err] if mb_err else []
+        err = fill_bank_values_from_sap(index, raw, row_mb, [ref], resolved)
         if err:
             row_errs.append(err)
         for k in BANK_ORG_KEYS:
@@ -1320,7 +1372,7 @@ def process_bank_posting(
                 if k not in from_config:
                     from_config.append(k)
         if not row_errs:
-            fill_bank_values_from_sap(index, raw, match_by, [ref], resolved, after_config=True)
+            fill_bank_values_from_sap(index, raw, row_mb, [ref], resolved, after_config=True)
         if _blank(raw.get("value_date")) and is_true(defaults.get("value_date_required")):
             raw["value_date"] = raw.get("posting_date")
             if "value_date (= posting_date)" not in from_config:
@@ -1328,6 +1380,7 @@ def process_bank_posting(
         if resolved:
             logger.info(f"[BANK POST] {batch_id} row {raw.get('row')}: " + "; ".join(resolved))
         item = normalise(raw, cfg)
+        item["match_by"] = row_mb
         errs = row_errs + validate(item, clear)
         key = (item["company_code"], item["customer"],
                item["invoice_ref"].upper() if clear else "UTR:" + item["utr"].upper())
@@ -1339,7 +1392,7 @@ def process_bank_posting(
 
         extra: Dict[str, Any] = {}
         if not errs and index is not None and clear:
-            oi_errs, extra = check_open_items(item, index, match_by)
+            oi_errs, extra = check_open_items(item, index, row_mb)
             errs.extend(oi_errs)
 
         res = {
@@ -1348,6 +1401,7 @@ def process_bank_posting(
             "company_code": item["company_code"],
             "customer": item["customer"],
             "invoice_ref": item["invoice_ref"],
+            "match_by": item["match_by"],
             "utr": item["utr"] or None,
             "amount": float(item["amount"]) if item["amount"] is not None else None,
             "currency": item["currency"],
@@ -1410,7 +1464,7 @@ def process_bank_posting(
         else:
             sap_status = "ok"
             for n, (item, res) in enumerate(prepared, start=1):
-                d = client.post(f"{batch_id}-{n:04d}", item, match_by)
+                d = client.post(f"{batch_id}-{n:04d}", item, item.get("match_by") or match_by)
                 sap_st = d.get("Status")
                 success = sap_st == "S"
                 res.update(
@@ -1482,7 +1536,7 @@ def process_bank_posting(
         "batch_id": batch_id,
         "dry_run": dry_run,
         "clear": clear,
-        "match_by": match_by,
+        "match_by": "AUTO" if auto_match else match_by,
         "source": file_path or "json",
         "from_config": from_config,
         "sap_posting": sap_status,

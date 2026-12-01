@@ -152,6 +152,40 @@ class SAPInvoiceIndex:
     def check_customer(self, kunnr: str, bukrs: str) -> List[str]:
         return self.customers.check(kunnr, bukrs)
 
+    @staticmethod
+    def _name_key(v: Any) -> str:
+        return re.sub(r"[^a-z0-9]", "", _text(v).casefold())
+
+    def customer_by_name(self, name: str) -> Tuple[Optional[str], Optional[str]]:
+        """SAP customer whose master name (KNA1 NAME1, or NAME1 + NAME2) is this name; (kunnr, note)."""
+        want = self._name_key(name)
+        if not want or not self.customers.kna1:
+            return None, None
+        hits = sorted({k for k, r in self.customers.kna1.items()
+                       if want in (self._name_key(r.get("name1")),
+                                   self._name_key(_text(r.get("name1")) + _text(r.get("name2"))))})
+        if len(hits) == 1:
+            return hits[0], f"customer {hits[0].lstrip('0')} from SAP: customer master name (KNA1) = '{name}'"
+        if hits:
+            return None, (f"Several SAP customers are named '{name}' ({', '.join(h.lstrip('0') for h in hits)}): "
+                          f"send 'customer'")
+        return None, f"No SAP customer is named '{name}' (KNA1): send 'customer'"
+
+    def customer_company_codes(self, kunnr: str) -> List[str]:
+        """Company codes the customer is created in (KNB1)."""
+        return sorted({b for b, k in (self.customers.knb1 or {}) if k == kunnr})
+
+    def company_currency(self, bukrs: str) -> Optional[str]:
+        """Local currency of the company code (T001-WAERS)."""
+        if not hasattr(self, "_t001"):
+            try:
+                self._t001 = {_text(r.get("bukrs")).upper(): _text(r.get("waers")).upper()
+                              for r in self._x.fetch_table_data("T001").to_dict("records")}
+            except Exception as e:
+                logger.warning(f"[INVOICE] company codes (T001) could not be read from SAP: {e}")
+                self._t001 = {}
+        return self._t001.get(bukrs) or None
+
     def revenue_gl(self, bukrs: str, kunnr: str, doc_type: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """
         Revenue G/L (and its tax code) the way SAP posted the latest earlier invoice of this document type:

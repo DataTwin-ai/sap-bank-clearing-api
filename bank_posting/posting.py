@@ -752,6 +752,50 @@ class OpenItemIndex:
                 self._house_banks = []
         return [r for r in self._house_banks if str(r.get("bukrs", "")).upper() == bukrs]
 
+    def gl_lines(self) -> List[Dict[str, Any]]:
+        """G/L line items (BSIS) from SAP. Read once; [] if BSIS cannot be read."""
+        if getattr(self, "_gl_lines", None) is None:
+            try:
+                self._gl_lines = _records(self._x, "BSIS")
+            except Exception as e:
+                logger.warning(f"[BANK] G/L line items (BSIS) could not be read from SAP: {e}")
+                self._gl_lines = []
+        return self._gl_lines
+
+    def bank_gl_history(self, bukrs: str, kunnr: str, doc_type: str = "DZ") -> Tuple[Optional[str], Optional[str]]:
+        """
+        Bank G/L of the latest earlier bank receipt in SAP (document type doc_type, bank line = debit,
+        posting key 40): the customer's own receipts first, then any receipt of the company code.
+        Returns (gl, note).
+        """
+        lines = [r for r in self.gl_lines()
+                 if str(r.get("bukrs", "")).upper() == bukrs and _text(r.get("blart")).upper() == doc_type
+                 and str(r.get("shkzg")) == "S" and _text(r.get("bschl")) == "40" and _text(r.get("hkont"))]
+        if not lines:
+            return None, None
+        paid_by = {(alpha(r.get("belnr")), _text(r.get("gjahr"))) for r in self.rows + (self.cleared or [])
+                   if str(r.get("bukrs", "")).upper() == bukrs and alpha(r.get("kunnr")) == kunnr
+                   and str(r.get("shkzg")) == "H"}
+        own = [r for r in lines if (alpha(r.get("belnr")), _text(r.get("gjahr"))) in paid_by]
+        for scope, cands in ((f"customer {kunnr.lstrip('0')}", own), (f"company {bukrs}", lines)):
+            if cands:
+                r = max(cands, key=lambda x: (_text(x.get("budat")), alpha(x.get("belnr"))))
+                gl = alpha(r.get("hkont"))
+                return gl, (f"bank G/L {gl.lstrip('0')} from SAP: latest bank receipt of {scope} "
+                            f"({alpha(r.get('belnr'))}/{_text(r.get('gjahr'))}, posted {_text(r.get('budat'))})")
+        return None, None
+
+    def gl_uses_value_date(self, bukrs: str, gl: str) -> Optional[bool]:
+        """Whether the latest debit posting on this G/L in SAP carried a value date (None = no posting yet)."""
+        lines = [r for r in self.gl_lines()
+                 if str(r.get("bukrs", "")).upper() == bukrs and alpha(r.get("hkont")) == gl
+                 and str(r.get("shkzg")) == "S"]
+        if not lines:
+            return None
+        r = max(lines, key=lambda x: (_text(x.get("budat")), alpha(x.get("belnr"))))
+        v = _text(r.get("valut"))
+        return bool(v) and not v.startswith("0000")
+
     def invoice_currency(self, bukrs: str, kunnr: Optional[str], field: str, refs: List[str]) -> Optional[str]:
         """Currency (WAERS) of the open invoice(s) in SAP; None when not found or mixed."""
         key = field.lower()
@@ -887,29 +931,44 @@ def fill_bank_values_from_sap(
     notes: List[str], after_config: bool = False,
 ) -> Optional[str]:
     """
-    Fills the empty currency / bank_gl of a row (keys company_code, customer, currency, bank_gl,
-    bank_account) from SAP, so they need not be kept in config.ini:
-      before config (after_config=False): currency = currency of the open invoice(s);
-        bank_gl = the house bank account with the number in bank_account (T012K).
-      after config (after_config=True): bank_gl = the company's only house bank account.
-    Order: request / Excel > SAP invoice / bank account number > config.ini > only house bank account.
-    Returns an error message, or None.
+    Fills the empty currency / bank_gl / value_date of a row (keys company_code, customer, currency,
+    bank_gl, bank_account, value_date, posting_date, doc_type) from SAP, so nothing has to be kept in
+    config.ini:
+      currency   = currency of the open invoice(s)
+      bank_gl    = the house bank account with the number in bank_account (T012K)
+                   > the bank G/L of the latest earlier bank receipt of the customer, else of the company
+                   > the company's only house bank account (T012K)
+      value_date = posting date, when the latest posting on that bank G/L had a value date
+    Called before config.ini (after_config=False) and after it (after_config=True: only the value date
+    for a bank G/L that came from config). Returns an error message, or None.
     """
     bukrs = _text(row.get("company_code")).upper()
     if index is None or not bukrs:
         return None
-    if not after_config and _blank(row.get("currency")) and refs:
-        cur = index.invoice_currency(bukrs, alpha(row.get("customer")) or None, match_by, refs)
-        if cur:
-            row["currency"] = cur
-            notes.append(f"currency {cur} from the SAP invoice")
-    if not _blank(row.get("bank_gl")) or (not after_config and _blank(row.get("bank_account"))):
-        return None
-    gl, note, err = sap_bank_gl(index, bukrs, _text(row.get("currency")).upper(),
-                                None if after_config else row.get("bank_account"))
-    if gl:
-        row["bank_gl"] = gl
-        notes.append(note)
+    err = None
+    if not after_config:
+        if _blank(row.get("currency")) and refs:
+            cur = index.invoice_currency(bukrs, alpha(row.get("customer")) or None, match_by, refs)
+            if cur:
+                row["currency"] = cur
+                notes.append(f"currency {cur} from the SAP invoice")
+        if _blank(row.get("bank_gl")):
+            gl = note = None
+            if not _blank(row.get("bank_account")):
+                gl, note, err = sap_bank_gl(index, bukrs, _text(row.get("currency")).upper(), row.get("bank_account"))
+            else:
+                gl, note = index.bank_gl_history(bukrs, alpha(row.get("customer")),
+                                                 _text(row.get("doc_type")).upper() or "DZ")
+                if not gl:
+                    gl, note, _ = sap_bank_gl(index, bukrs, _text(row.get("currency")).upper(), None)
+            if gl:
+                row["bank_gl"] = gl
+                notes.append(note)
+    if _blank(row.get("value_date")) and not _blank(row.get("bank_gl")) and row.get("posting_date"):
+        gl = alpha(row.get("bank_gl"))
+        if index.gl_uses_value_date(bukrs, gl):
+            row["value_date"] = row["posting_date"]
+            notes.append(f"value date = posting date: the latest SAP posting on bank G/L {gl.lstrip('0')} has one")
     return err
 
 
@@ -1201,7 +1260,9 @@ def process_bank_posting(
     # SAP comes before the DataTwin table: document numbers repeat across company codes
     # (1800000003 is in 01AB, ITC3 and SGG1), and only SAP knows which one is open with this amount.
     # Currency: row > SAP open invoice > config. Bank G/L: row > SAP house bank account with the
-    # bank_account number (T012K) > config > the company's only SAP house bank account.
+    # bank_account number (T012K) > SAP: bank G/L of the latest earlier receipt of the customer, else
+    # of the company > the company's only SAP house bank account > config.
+    # Value date: row > posting date when SAP's latest posting on that bank G/L has one > config.
     # House bank, value date: row > [company:<bukrs>] > [org:<org_id>].
     need_db = [_text(r.get("invoice_ref")) for r in raw_items
                if _blank(r.get("company_code")) and not _blank(r.get("invoice_ref"))]

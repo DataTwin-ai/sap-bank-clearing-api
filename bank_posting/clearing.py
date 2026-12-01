@@ -637,7 +637,8 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
 
     # 3. company values: [company:<bukrs>] > [org:<org_id>] (only where the request left them empty)
     #    Currency: request > SAP open invoices > config. Bank G/L: request > SAP house bank account
-    #    with the bank_account number (T012K) > config > the company's only SAP house bank account.
+    #    with the bank_account number (T012K) > SAP: bank G/L of the latest earlier receipt of the customer /
+    #    company > the company's only SAP house bank account > config. Value date: SAP pattern of that G/L.
     defaults = sap_defaults(item["org_id"], item["company_code"])
     if not item["company_code"] and defaults.get("company_code"):
         item["company_code"] = defaults["company_code"].strip().upper()
@@ -661,7 +662,7 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
         if not item[key] and defaults.get(key):
             item[key] = conv(defaults[key].strip())
             from_config.append(key)
-    if not item["bank_gl"] and idx is not None and not errs:
+    if idx is not None and not errs:  # value date for a bank G/L that came from config
         fill_bank_values_from_sap(idx, item, match_by, refs, from_sap, after_config=True)
     item["currency"] = item["currency"].upper()
     item["bank_gl"] = alpha(item["bank_gl"]) if item["bank_gl"] else ""

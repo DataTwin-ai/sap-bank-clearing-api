@@ -766,8 +766,9 @@ class OpenItemIndex:
         """
         Bank G/L of the latest earlier bank receipt in SAP (document type doc_type, bank line = debit,
         posting key 40): the customer's own receipts first, then any receipt of the company code.
-        Returns (gl, note).
+        Returns (gl, note); the bank line itself is kept in self.last_bank_line (house bank etc.).
         """
+        self.last_bank_line = None
         lines = [r for r in self.gl_lines()
                  if str(r.get("bukrs", "")).upper() == bukrs and _text(r.get("blart")).upper() == doc_type
                  and str(r.get("shkzg")) == "S" and _text(r.get("bschl")) == "40" and _text(r.get("hkont"))]
@@ -781,6 +782,7 @@ class OpenItemIndex:
             if cands:
                 r = max(cands, key=lambda x: (_text(x.get("budat")), alpha(x.get("belnr"))))
                 gl = alpha(r.get("hkont"))
+                self.last_bank_line = r
                 return gl, (f"bank G/L {gl.lstrip('0')} from SAP: latest bank receipt of {scope} "
                             f"({alpha(r.get('belnr'))}/{_text(r.get('gjahr'))}, posted {_text(r.get('budat'))})")
         return None, None
@@ -959,6 +961,12 @@ def fill_bank_values_from_sap(
             else:
                 gl, note = index.bank_gl_history(bukrs, alpha(row.get("customer")),
                                                  _text(row.get("doc_type")).upper() or "DZ")
+                line = getattr(index, "last_bank_line", None) if gl else None
+                # house bank / account ID: as on that bank line (bank G/Ls whose field status needs them)
+                for key, field in (("house_bank", "hbkid"), ("house_bank_account", "hktid")):
+                    if line and _blank(row.get(key)) and _text(line.get(field)):
+                        row[key] = _text(line.get(field)).upper()
+                        notes.append(f"{key} {row[key]} from the same SAP bank line")
                 if not gl:
                     gl, note, _ = sap_bank_gl(index, bukrs, _text(row.get("currency")).upper(), None)
             if gl:

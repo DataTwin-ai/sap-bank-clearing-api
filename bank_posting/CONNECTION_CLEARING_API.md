@@ -511,7 +511,7 @@ More rules for bank rows:
 
 | # | Who | What | Status |
 |---|---|---|---|
-| 1 | SAP | `Z_INVOICE_POST` and `Z_BANK_POST_CLEAR_MULTI` | active in A4H client 200 (`$TMP`); other systems need a transport |
+| 1 | SAP | `Z_INVOICE_POST` and `Z_BANK_POST_CLEAR_MULTI` | active in A4H client 400 (`$TMP`, created 2026-12-21; earlier in client 200); other systems need a transport |
 | 2 | Finance / SAP | Revenue G/L and tax code for DAT1. The revenue accounts 34400000 and 40010000 require a tax code, but DAT1's tax procedure (ITC3IN) has no output tax code, so SAP rejects both. 40400000 (Sales Offsetting Acct) works without tax (tested in simulation) | **open** |
 | 3 | DB team | `ALTER TABLE public.active_cnx ADD COLUMN clearingdocid text;` (also `inactive_cnx` if rows are moved there) | **open** |
 | 4 | Finance | SAP customer number, company code, revenue G/L and tax code per invoice / org | **open**: AR Inbox must send them |

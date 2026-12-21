@@ -1,20 +1,61 @@
-# SAP side – Z_BANK_POST_CLEAR
+# SAP side – RFC function modules (Z_BANK_POST_CLEAR and others)
 
 Posts a bank receipt (Dr bank G/L, key 40) and clears the customer's open
 invoice via `POSTING_INTERFACE_CLEARING` (FB05 incoming-payment logic).
 Called from Python ([../posting.py](../posting.py)) through SAP's built-in
 SOAP-RFC endpoint `/sap/bc/soap/rfc` – no OData / SEGW project needed.
 
-## Objects in SAP (system A4H, client 200)
+## Objects in SAP
 
-| Object | Name | Package |
-|---|---|---|
-| Function group | `ZBANK_POST` | `$TMP` |
-| Function module (RFC-enabled) | `Z_BANK_POST_CLEAR` | `$TMP` |
+Current system: **A4H, client 400** (S/4HANA release 816, host `s4hana25`, `49.200.4.238:44383`).
+It replaced the old system (A4H, client 200, `183.83.196.74:44343`) on 2026-12-21. All objects
+below were created in the new system on 2026-12-21 via ADT from the sources in this folder and in
+[../../sap-extraction-api/sap_abap/](../../sap-extraction-api/sap_abap/). Each one is active and RFC-enabled,
+and each answers over SOAP-RFC.
 
-Created and activated via ADT on 2026-11-15. Source: [Z_BANK_POST_CLEAR.abap](Z_BANK_POST_CLEAR.abap)
-(ADT format – signature is in the code). `$TMP` is local: move to a Z package
+| Function group | Function module (RFC-enabled) | Used by | Source |
+|---|---|---|---|
+| `ZBANK_POST` | `Z_BANK_POST` | `/api/bank/post` (post, no clearing) | [Z_BANK_POST.abap](Z_BANK_POST.abap) |
+| `ZBANK_POST` | `Z_CUST_CLEAR` | `/api/clearing/post` (clear posted items) | [Z_CUST_CLEAR.abap](Z_CUST_CLEAR.abap) |
+| `ZBANK_POST` | `Z_BANK_POST_CLEAR` | post + clear one invoice | [Z_BANK_POST_CLEAR.abap](Z_BANK_POST_CLEAR.abap) |
+| `ZBANK_POST` | `Z_BANK_POST_CLEAR_MULTI` | post + clear several invoices | [Z_BANK_POST_CLEAR_MULTI.abap](Z_BANK_POST_CLEAR_MULTI.abap) |
+| `ZBANK_POST` | `Z_INVOICE_POST` | `/api/invoice/post` | [Z_INVOICE_POST.abap](Z_INVOICE_POST.abap) |
+| `ZDT_DELTA` | `Z_DT_DELTA_READ` | SAP sync, watermark mode (read-only) | [Z_DT_DELTA_READ.abap](../../sap-extraction-api/sap_abap/Z_DT_DELTA_READ.abap) |
+
+The OData service `ZGENERIC_DATA_SRV` (used by the sync) already existed in the new system.
+
+Package `$TMP` in both systems. `$TMP` is local: move the objects to a Z package
 with a transport (SE03 / ADT "Change Package Assignment") before moving to QA/PRD.
+
+Tests in the new system so far (2026-12-21):
+
+- Every function above is found over SOAP-RFC (`RFC_GET_FUNCTION_INTERFACE`, HTTP 200).
+- `Z_DT_DELTA_READ` returns the SAP clock and 66 BSID rows changed since 2026-12-01.
+- No posting function has been called yet, not even in simulation. The new client has
+  different company codes (e.g. 9819, N211, 1200, 4656), so start with `IV_SIMULATE = X`.
+
+The sections below describe each function. The test results in them come from the old system (client 200).
+
+### Creating the objects in another system (ADT REST API)
+
+Sources are in ADT format (the signature is part of the code). With an SAP user that may develop
+(base `https://<host>:<port>`, parameter `sap-client`, basic auth, stateful session):
+
+1. `GET /sap/bc/adt/discovery` with header `X-CSRF-Token: Fetch` and `X-sap-adt-sessiontype: stateful`.
+   Send the returned token on every later call.
+2. Function group: `POST /sap/bc/adt/functions/groups`, content type
+   `application/vnd.sap.adt.functions.groups.v3+xml`, body `group:abapFunctionGroup` with
+   `adtcore:name`, `adtcore:description`, `adtcore:type="FUGR/F"` and `<adtcore:packageRef adtcore:name="$TMP"/>`.
+3. Function module: `POST /sap/bc/adt/functions/groups/<group>/fmodules`, content type
+   `application/vnd.sap.adt.functions.fmodules.v3+xml`, body `fmodule:abapFunctionModule` with
+   `adtcore:type="FUGR/FF"`, `fmodule:processingType="rfc"` and a `containerRef` to the group.
+4. `POST .../fmodules/<fm>?_action=LOCK&accessMode=MODIFY` → `LOCK_HANDLE`.
+   Then `PUT .../fmodules/<fm>/source/main?lockHandle=…` (text/plain, the `.abap` file).
+   Then `POST ...?_action=UNLOCK&lockHandle=…`.
+5. `POST /sap/bc/adt/activation?method=activate&preauditRequested=true` with an
+   `adtcore:objectReferences` body naming the function module.
+6. Check: `GET .../fmodules/<fm>` shows `fmodule:processingType="rfc"` and `adtcore:version="active"`.
+   A SOAP-RFC call of `RFC_GET_FUNCTION_INTERFACE` with `FUNCNAME = <fm>` answers HTTP 200.
 
 ## Interface
 

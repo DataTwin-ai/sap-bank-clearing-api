@@ -90,6 +90,7 @@ Disable with `"update_db": false`. Result is returned in `db_update`.
 ## Status
 
 - Dry run: working against live SAP (BSID open items via `ZGENERIC_DATA_SRV`).
-- `Z_BANK_POST_CLEAR` is created and active in SAP (A4H/200, package `$TMP`);
-  Python → SOAP → FM call verified with error cases.
+- All `ZBANK_POST` functions (and `Z_DT_DELTA_READ`) are created and active in the current SAP
+  (A4H client 400, package `$TMP`, since 2026-12-21; before that A4H client 200). Python → SOAP → FM call
+  verified with error cases in client 200; see [sap_abap/README.md](sap_abap/README.md).
 - First real posting still to be done with a valid bank G/L → see [sap_abap/README.md](sap_abap/README.md).

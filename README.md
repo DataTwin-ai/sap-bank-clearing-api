@@ -255,7 +255,10 @@ On the host: container `sap-bank-clearing-api`, files under `/opt/sap-bank-clear
 
 ### Operations
 
-- Deploy: push to `main` (with a webhook) or *Start build* in CodeBuild.
+- Deploy: push to `main` (with a webhook) or *Start build* in CodeBuild on branch `main`.
+- Only `main` deploys (`DEPLOY_BRANCH` in [buildspec.yml](buildspec.yml)). Pull-request builds and other
+  branches only check and package the code (bundle in S3), the EC2 container is not touched.
+  A manual build started on a commit id instead of a branch name does not deploy either.
 - Build without deploying: set `DEPLOY_ENABLED=false` on the build.
 - Roll back: re-run an older build, or on the host
   `docker rm -f sap-bank-clearing-api` and re-run with an older `sap-bank-clearing-api:<release>` image.

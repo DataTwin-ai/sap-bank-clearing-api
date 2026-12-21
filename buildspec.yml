@@ -3,7 +3,9 @@
 #   1. Check the Python sources compile
 #   2. Package the source as a tar.gz bundle and upload it to S3
 #   3. Deploy via SSM Run Command: the EC2 host downloads the bundle,
-#      runs `docker build` and restarts the container (deploy/deploy.sh)
+#      runs `docker build` and restarts the container (deploy/deploy.sh).
+#      Only builds of $DEPLOY_BRANCH (main) deploy; pull-request builds and
+#      other branches stop after step 2.
 #
 # No ECR and no privileged mode needed: the image is built on the EC2 host.
 # Override any variable below in the CodeBuild project's environment settings.
@@ -21,6 +23,8 @@ env:
     DEPLOY_INSTANCE_IDS: "i-019cd9689708261b3"
     # Set to "false" to only package + upload (no EC2 deploy)
     DEPLOY_ENABLED: "true"
+    # Only this branch deploys: a push to it, or a manual build started on it
+    DEPLOY_BRANCH: "main"
     HOST_PORT: "8000"
     # URL prefix nginx serves the API under (https://demo.datatwin.ai/sap/bank)
     ROOT_PATH: "/sap/bank"
@@ -57,6 +61,18 @@ phases:
       - |
         if [ "$DEPLOY_ENABLED" != "true" ]; then
           echo "DEPLOY_ENABLED=$DEPLOY_ENABLED - skipping EC2 deployment"
+          exit 0
+        fi
+        # Branch of this build. Webhook: CODEBUILD_WEBHOOK_TRIGGER is "branch/<name>" for a push,
+        # "pr/<number>" for a pull request. Manual build: CODEBUILD_SOURCE_VERSION is the branch.
+        TRIGGER="${CODEBUILD_WEBHOOK_TRIGGER:-}"
+        if [ -n "$TRIGGER" ]; then
+          case "$TRIGGER" in branch/*) BRANCH="${TRIGGER#branch/}" ;; *) BRANCH="" ;; esac
+        else
+          BRANCH="${CODEBUILD_SOURCE_VERSION#refs/heads/}"
+        fi
+        if [ "$BRANCH" != "$DEPLOY_BRANCH" ]; then
+          echo "Build of '${TRIGGER:-${CODEBUILD_SOURCE_VERSION:-unknown}}' is not branch ${DEPLOY_BRANCH} - skipping EC2 deployment"
           exit 0
         fi
         set -e

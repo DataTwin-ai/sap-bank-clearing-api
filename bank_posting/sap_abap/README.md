@@ -74,6 +74,7 @@ Sources are in ADT format (the signature is part of the code). With an SAP user 
 | IV_INVOICE_REF | CHAR20 | value to find the open item |
 | IV_UTR | XBLNR1 | optional; duplicate check + header reference |
 | IV_SGTXT | SGTXT | optional item text |
+| IV_SKIP_FIELDS | STRING | optional; bank line fields to leave out, e.g. `VALUT,ZUONR` (see below) |
 
 | Export | |
 |---|---|
@@ -150,6 +151,15 @@ DataTwin invoice number.
 (house bank account ID). When given they are posted on the bank line (`BSEG-HBKID`, `BSEG-HKTID`); bank G/Ls
 whose field status requires them (DPDL 10601012: SBIDL / SBIM) fail with "Make an entry in mandatory field
 House Bank" without them. Existing callers are not affected.
+
+## Skipped bank line fields (2026-12-31)
+
+`Z_BANK_POST`, `Z_BANK_POST_CLEAR` and `Z_BANK_POST_CLEAR_MULTI` take an optional `IV_SKIP_FIELDS` (string,
+e.g. `VALUT,ZUONR`). The listed optional fields (`ZUONR`, `SGTXT`, `VALUT`, `HBKID`, `HKTID`) are not filled on
+the bank line (line 1); the customer line is unchanged. In the new SAP (A4H client 400) the bank G/Ls have no
+assignment field (24500000 / G001 has no value date either), so FB01 / FB05 stopped with
+"Field BSEG-ZUONR. does not exist in dynpro SAPMF05A 0300" before anything was posted. The API then sends the
+same posting again with that field in `IV_SKIP_FIELDS` and returns a warning. Existing callers are not affected.
 
 ## Z_BANK_POST and Z_CUST_CLEAR (two-step flow, 2026-12-01)
 

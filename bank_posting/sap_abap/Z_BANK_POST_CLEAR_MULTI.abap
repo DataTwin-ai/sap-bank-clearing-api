@@ -17,6 +17,7 @@ FUNCTION z_bank_post_clear_multi
     VALUE(iv_sgtxt) TYPE sgtxt OPTIONAL
     VALUE(iv_hbkid) TYPE hbkid OPTIONAL
     VALUE(iv_hktid) TYPE hktid OPTIONAL
+    VALUE(iv_skip_fields) TYPE string OPTIONAL
   EXPORTING
     VALUE(ev_status) TYPE char1
     VALUE(ev_belnr) TYPE belnr_d
@@ -188,23 +189,27 @@ FUNCTION z_bank_post_clear_multi
   ENDIF.
 
   " Bank line (P) : posting key 40 = debit G/L
+  " IV_SKIP_FIELDS (e.g. 'VALUT,ZUONR'): optional bank line fields left out because the bank
+  " G/L's field status has no such field (SAP: 'Field BSEG-<x>. does not exist in dynpro SAPMF05A 0300')
   WRITE iv_wrbtr TO lv_amount CURRENCY iv_waers LEFT-JUSTIFIED.
   APPEND VALUE #( stype = 'P' count = 1 fnam = 'RF05A-NEWBS' fval = '40' ) TO lt_ftpost.
   APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-HKONT' fval = iv_hkont ) TO lt_ftpost.
   APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-WRBTR' fval = lv_amount ) TO lt_ftpost.
-  APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-ZUONR' fval = lv_zuonr ) TO lt_ftpost.
-  IF iv_sgtxt IS NOT INITIAL.
+  IF iv_skip_fields NS 'ZUONR'.
+    APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-ZUONR' fval = lv_zuonr ) TO lt_ftpost.
+  ENDIF.
+  IF iv_sgtxt IS NOT INITIAL AND iv_skip_fields NS 'SGTXT'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-SGTXT' fval = iv_sgtxt ) TO lt_ftpost.
   ENDIF.
-  IF iv_valut IS NOT INITIAL.
+  IF iv_valut IS NOT INITIAL AND iv_skip_fields NS 'VALUT'.
     WRITE iv_valut TO lv_date.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-VALUT' fval = lv_date ) TO lt_ftpost.
   ENDIF.
   " House bank / account ID: required by bank G/Ls whose field status asks for them
-  IF iv_hbkid IS NOT INITIAL.
+  IF iv_hbkid IS NOT INITIAL AND iv_skip_fields NS 'HBKID'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-HBKID' fval = iv_hbkid ) TO lt_ftpost.
   ENDIF.
-  IF iv_hktid IS NOT INITIAL.
+  IF iv_hktid IS NOT INITIAL AND iv_skip_fields NS 'HKTID'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-HKTID' fval = iv_hktid ) TO lt_ftpost.
   ENDIF.
 

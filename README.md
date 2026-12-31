@@ -69,6 +69,8 @@ Values a row (or the Excel file) leaves empty are filled from SAP; config.ini is
 | `value_date` | request | posting date, when SAP's latest posting on that bank G/L has a value date (if the G/L has no value date field in SAP, the posting is sent again without it, with a warning; the same for the assignment) | `value_date_required` in config | |
 
 An unknown `bank_account` makes the row INVALID. `POST /api/clearing/post` uses the same order.
+House bank accounts (T012K) are read with the standard RFC `RFC_READ_TABLE` (SOAP-RFC); in S/4 T012K is the
+CDS view `V_T012K_DDL`, which the OData service cannot read. OData is the fallback.
 
 `POST /api/invoice/post` (new invoice, not in SAP yet):
 

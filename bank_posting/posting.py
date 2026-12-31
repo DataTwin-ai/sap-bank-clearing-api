@@ -681,6 +681,10 @@ def validate(item: Dict[str, Any], clear: bool = True) -> List[str]:
     return errs
 
 
+# T012K fields used for the bank G/L (RFC_READ_TABLE reads only these; its rows hold 512 characters)
+HOUSE_BANK_FIELDS = ["BUKRS", "HBKID", "HKTID", "BANKN", "WAERS", "HKONT"]
+
+
 def _records(extractor: SAPODataExtractor, table: str) -> List[Dict[str, Any]]:
     df = extractor.fetch_table_data(table)
     return df.to_dict("records") if not df.empty else []
@@ -742,14 +746,23 @@ class OpenItemIndex:
         self.house_bank_error: Optional[str] = None
 
     def house_bank_accounts(self, bukrs: str) -> List[Dict[str, Any]]:
-        """SAP house bank accounts (T012K) of one company code. Read once; [] if T012K cannot be read."""
+        """
+        SAP house bank accounts (T012K) of one company code. Read once; [] if T012K cannot be read.
+        Read via RFC_READ_TABLE (SOAP-RFC) first: in S/4 (new SAP) T012K is the CDS view V_T012K_DDL,
+        which ZGENERIC_DATA_SRV cannot read (HTTP 500 after its retries, ~15 s). OData is the fallback.
+        """
         if self._house_banks is None:
             try:
-                self._house_banks = _records(self._x, "T012K")
-            except Exception as e:
-                self.house_bank_error = str(e)
-                logger.warning(f"[BANK] house bank accounts (T012K) could not be read from SAP: {e}")
-                self._house_banks = []
+                self._house_banks = SAPBankPostingClient().read_table("T012K", HOUSE_BANK_FIELDS)
+            except Exception as rfc_err:
+                logger.warning(f"[BANK] T012K via RFC_READ_TABLE failed ({rfc_err}); trying OData")
+                try:
+                    self._house_banks = _records(self._x, "T012K")
+                except Exception as odata_err:
+                    self.house_bank_error = f"RFC_READ_TABLE: {rfc_err}; OData: {odata_err}"
+                    logger.warning(f"[BANK] house bank accounts (T012K) could not be read from SAP: "
+                                   f"{self.house_bank_error}")
+                    self._house_banks = []
         return [r for r in self._house_banks if str(r.get("bukrs", "")).upper() == bukrs]
 
     def gl_lines(self) -> List[Dict[str, Any]]:
@@ -1117,16 +1130,22 @@ def bank_fields_skipped_note(bank_gl: Any, fields: List[str]) -> str:
 # ---------------------------------------------------------------------------
 # SAP posting client (RFC Z_BANK_POST_CLEAR via SOAP)
 # ---------------------------------------------------------------------------
+def _xml_text(el: ET.Element, tag: str, strip: bool = True) -> str:
+    """Text of the child `tag` of a SOAP-RFC response element ('' when missing)."""
+    t = el.findtext(tag) or ""
+    return t.strip() if strip else t
+
+
 class SAPBankPostingClient:
     """Calls RFC function module Z_BANK_POST_CLEAR via SAP SOAP-RFC (/sap/bc/soap/rfc)."""
 
     NS = "urn:sap-com:document:sap:rfc:functions"
 
-    def __init__(self, bank_cfg: Dict[str, str]):
+    def __init__(self, bank_cfg: Optional[Dict[str, str]] = None):
         sap = load_sap_odata_config()
         scheme = "https" if sap.get("use_https", True) else "http"
         self.url = f"{scheme}://{sap['host']}:{sap['port']}/sap/bc/soap/rfc"
-        self.fm = bank_cfg["rfc_function"]
+        self.fm = (bank_cfg or {}).get("rfc_function", "")
         self.params = {"sap-client": str(sap.get("client", "200"))}
         self.timeout = int(sap.get("timeout", 90))
         self.s = requests.Session()
@@ -1139,6 +1158,30 @@ class SAPBankPostingClient:
             for k, v in params.items()
             if v not in (None, "")
         )
+        return self._post(fm, body)
+
+    def read_table(self, table: str, fields: List[str], where: str = "") -> List[Dict[str, str]]:
+        """
+        Rows of a SAP table via RFC_READ_TABLE (for tables ZGENERIC_DATA_SRV cannot read, e.g. T012K
+        in S/4). fields: SAP field names; where: optional ABAP WHERE clause. Keys lower case, values
+        stripped (same shape as the OData rows).
+        """
+        fields_xml = "".join(f"<item><FIELDNAME>{xml_escape(f)}</FIELDNAME></item>" for f in fields)
+        # OPTIONS lines hold 72 characters
+        options = "".join(f"<item><TEXT>{xml_escape(where[i:i + 72])}</TEXT></item>"
+                          for i in range(0, len(where), 72))
+        body = (f"<QUERY_TABLE>{xml_escape(table)}</QUERY_TABLE><FIELDS>{fields_xml}</FIELDS>"
+                f"<OPTIONS>{options}</OPTIONS><DATA/>")
+        resp = self._post("RFC_READ_TABLE", body)
+        layout = [(_xml_text(it, "FIELDNAME").lower(), int(_xml_text(it, "OFFSET") or 0),
+                   int(_xml_text(it, "LENGTH") or 0)) for it in resp.findall("./FIELDS/item")]
+        rows = []
+        for it in resp.findall("./DATA/item"):
+            wa = _xml_text(it, "WA", strip=False)
+            rows.append({name: wa[off:off + length].strip() for name, off, length in layout})
+        return rows
+
+    def _post(self, fm: str, body: str) -> ET.Element:
         env = (
             '<?xml version="1.0" encoding="utf-8"?>'
             '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '

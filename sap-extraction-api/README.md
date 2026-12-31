@@ -30,6 +30,11 @@ Tables listed in `[delta] tables` (e.g. `BSID`) are not reloaded in full. The wo
      - The first poll, and one poll every `full_compare_minutes` (1440), read the whole table. That
        finds rows that left SAP (REMOVED) and resets the watermark. If the RFC fails, that poll also
        falls back to a full read.
+     - The RFC rows are put into the format of the full read before they are compared
+       (`delta.align_watermark_rows`): empty dates become `0000-00-00`, the client (MANDT) takes the
+       value of one OData row of the table (`''` for BSID/BSAD in the new SAP, `400` for VBRK/VBRP),
+       and columns the full read does not have are dropped. MANDT and AUGDT are BSID/BSAD key fields:
+       before this (2026-12-31) one open item got two passports and two BT3H rows.
      - A new BSAD row marks its BSID row REMOVED at once, so cleared invoices do not wait for the
        full compare.
    - `[delta] mode = full`: the whole table is read every poll through OData.

@@ -303,21 +303,7 @@ class SAPODataExtractor:
             if not results:
                 break
 
-            chunk_rows: List[Dict[str, Any]] = []
-            for item in results:
-                raw_json = item.get("RowJson") or item.get("JsonData") or ""
-                if raw_json:
-                    parsed = json.loads(raw_json)
-                    chunk_rows.append({str(k).lower(): v for k, v in parsed.items()})
-                else:
-                    clean_item = {
-                        str(k).lower(): v
-                        for k, v in item.items()
-                        if k not in ("__metadata", "TableName", "RowIndex")
-                    }
-                    if clean_item:
-                        chunk_rows.append(clean_item)
-
+            chunk_rows = _parse_rows(results)
             if not chunk_rows:
                 break
 
@@ -341,4 +327,33 @@ class SAPODataExtractor:
             "sap_count": total_sap_rows,
             "complete": unlimited and total_sap_rows >= 0 and len(all_rows) == total_sap_rows,
         }
+
+    def sample_row(self, table_name: str) -> Optional[Dict[str, Any]]:
+        """
+        One row of the table exactly as the full read returns it (None when the table is empty).
+        The delta poller uses it to put watermark rows (Z_DT_DELTA_READ) into this format.
+        """
+        table_upper = clean_table_name(table_name)
+        data = self._request("TableDataSet", params={"$filter": f"TableName eq '{table_upper}'", "$top": 1})
+        rows = _parse_rows(data.get("d", {}).get("results", []))
+        return rows[0] if rows else None
+
+
+def _parse_rows(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """TableDataSet entries -> plain dicts (lower-case column names, raw JSON values)."""
+    rows: List[Dict[str, Any]] = []
+    for item in results:
+        raw_json = item.get("RowJson") or item.get("JsonData") or ""
+        if raw_json:
+            parsed = json.loads(raw_json)
+            rows.append({str(k).lower(): v for k, v in parsed.items()})
+        else:
+            clean_item = {
+                str(k).lower(): v
+                for k, v in item.items()
+                if k not in ("__metadata", "TableName", "RowIndex")
+            }
+            if clean_item:
+                rows.append(clean_item)
+    return rows
 

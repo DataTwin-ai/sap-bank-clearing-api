@@ -174,6 +174,39 @@ def to_db(value: Any, pg: str) -> Any:
         return None
 
 
+EMPTY_DATE = "0000-00-00"   # an initial DATS value as the full read (ZGENERIC_DATA_SRV) returns it
+
+
+def align_watermark_rows(meta: Sequence[Dict[str, Any]], rows: List[Dict[str, Any]],
+                         sample: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Puts rows of the watermark read (Z_DT_DELTA_READ) into the format of the full read, so both reads
+    give one SAP row the same key hash and row hash. They differ in the new SAP (A4H):
+      * empty dates (DATS)  full read '0000-00-00', watermark read ''  -> '0000-00-00'
+      * client (CLNT)       full read '' for BSID / BSAD (compatibility views) but '400' for VBRK /
+                            VBRP, watermark read always '400'          -> the value of `sample`
+      * columns only the watermark read has (VBRP CWM_MENGE / CWM_MEINS)  -> dropped
+    Columns only the full read has (HIST_TAX_FACTOR*, VBRP DRAFT) stay empty: their value is unknown.
+    MANDT and AUGDT are key fields of BSID / BSAD: unaligned, the watermark copy of an open item got a
+    second passport (and BT3H row) that the next full compare marked REMOVED although the item was open.
+    `sample` is one row of the full read of the same table (None: client left as it is).
+    """
+    types = {str(m.get("column_name") or "").lower(): str(m.get("data_type") or "").upper() for m in meta}
+    dates = [c for c, t in types.items() if t == "DATS"]
+    clients = [c for c, t in types.items() if t == "CLNT" and sample and c in sample]
+    for row in rows:
+        if sample:
+            for c in [c for c in row if c not in sample]:
+                del row[c]
+        for c in dates:
+            if row.get(c) in ("", "00000000"):
+                row[c] = EMPTY_DATE
+        for c in clients:
+            if c in row:
+                row[c] = sample[c]
+    return rows
+
+
 def _canon(v: Any) -> str:
     return repr(v) if isinstance(v, float) else str(v)
 
@@ -506,6 +539,8 @@ def _read_sap(cur, sap_table: str, target: str, cfg: Dict[str, Any],
         try:
             rows, clock = rfc.changed_rows(sap_table, since)
             meta = odata.get_table_metadata(sap_table)
+            if rows:
+                rows = align_watermark_rows(meta, rows, odata.sample_row(sap_table))
             return {"meta": meta, "rows": rows, "sap_count": -1, "complete": False}, "watermark", clock
         except SAPAuthBlocked:
             raise

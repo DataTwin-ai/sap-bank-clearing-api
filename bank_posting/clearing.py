@@ -43,6 +43,7 @@ from bank_posting.posting import (
     alpha,
     configured_sap_tables,
     db_company_codes,
+    detect_match_by,
     fill_bank_values_from_sap,
     is_true,
     load_bank_config,
@@ -327,6 +328,25 @@ def validate_clearing(item: Dict[str, Any], match_by: str, posting: bool = True)
             f"(difference {item['amount'] - total}); partial clearing is not supported"
         )
     return errs
+
+
+def fallback_match_by(index: OpenItemIndex, refs: List[str], match_by: str,
+                      kunnr: Optional[str] = None, bukrs: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    """
+    The SAP field to match the invoices on: match_by when it finds every invoice in SAP (open or
+    cleared), else the one field (XBLNR / BELNR / ZUONR) that finds all of them, e.g. match_by XBLNR
+    sent for a connection that holds SAP document numbers. Returns (match_by, note); note only on a switch.
+    """
+    missing = [r for r in refs
+               if not (index.docs_by(match_by, r, kunnr, bukrs) or index.docs_by(match_by, r, kunnr, bukrs, True))]
+    if not missing:
+        return match_by, None
+    fields = {detect_match_by(index, r, kunnr, bukrs)[0] for r in refs}
+    if len(fields) != 1 or None in fields or match_by in fields:
+        return match_by, None
+    found = fields.pop()
+    return found, (f"match_by {match_by} finds no SAP invoice for {', '.join(missing)}; "
+                   f"matched by {found} instead (the invoice references are SAP {found} values)")
 
 
 def check_invoices_in_sap(item: Dict[str, Any], index: OpenItemIndex, match_by: str) -> List[str]:
@@ -627,6 +647,16 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
     #    > DataTwin table (bukrs from SAP extraction) > [customers:..] / [org:..] config.
     #    SAP first: document numbers repeat across company codes, only SAP knows which one is open.
     usable = [i for i in item["invoices"] if i["invoice_ref"] and not i.get("unmapped")]
+    # match_by that does not find the invoices (e.g. XBLNR for SAP document numbers): use the field that does
+    if cnx["rows"] and usable:
+        try:
+            match_by, note = fallback_match_by(sap_index(), [i["invoice_ref"] for i in usable], match_by,
+                                               kunnr=item["customer"] or None, bukrs=item["company_code"] or None)
+        except RuntimeError:
+            note = None  # SAP not readable: the checks below report it
+        if note:
+            warnings.append(note)
+            logger.info(f"{log}: {note}")
     accounts = cnx.get("customer_accounts") or []
     if not item["customer"] and len(accounts) == 1:
         item["customer"] = accounts[0]

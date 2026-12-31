@@ -11,6 +11,7 @@
 !/api.py
 !/sap_sync_scheduler.py
 !/bank_posting/
+!/tests/
 !/.vscode/
 !/Dockerfile
 !/.dockerignore

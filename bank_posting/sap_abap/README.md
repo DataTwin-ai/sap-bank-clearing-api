@@ -152,6 +152,12 @@ DataTwin invoice number.
 whose field status requires them (DPDL 10601012: SBIDL / SBIM) fail with "Make an entry in mandatory field
 House Bank" without them. Existing callers are not affected.
 
+House bank accounts (T012K: `BUKRS HBKID HKTID BANKN WAERS HKONT`) are read with the standard
+`RFC_READ_TABLE` (2026-12-31): in the new SAP (S/4) T012K is the CDS view `V_T012K_DDL`, and
+`ZGENERIC_DATA_SRV` fails on it ("Use the associated entity V_T012K_DDL" for T012K, '"." is invalid here'
+for the view's `.NODE1` field). The SAP user needs table read authorization for T012K (S_TABU_DIS /
+S_TABU_NAM). Company DATA has no house bank account in BAM, so its bank G/L comes from BSIS history.
+
 ## Skipped bank line fields (2026-12-31)
 
 `Z_BANK_POST`, `Z_BANK_POST_CLEAR` and `Z_BANK_POST_CLEAR_MULTI` take an optional `IV_SKIP_FIELDS` (string,

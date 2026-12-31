@@ -20,7 +20,9 @@ Steps (POST /api/clearing/post):
          payment_doc / active_bs.documentid / SAP open credit with XBLNR = UTR): RFC Z_CUST_CLEAR
          clears that payment against the invoices (no new line items, clearing document only).
     6. update_db = true: active_cnx.<cnx_clearing_column> = clearing document,
-       on every row of the connection where the column is still empty.
+       on every row of the connection where the column is still empty, and
+       active_bs.documentid = bank receipt document (posting document, or the payment posted earlier)
+       on the bank row with the connection's UTR, where it is still empty.
 
 Nothing is posted in SAP when a check fails.
 """
@@ -806,7 +808,7 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
 
     clearing_doc = posted.get("Augbl") or posted.get("Belnr")
 
-    # 5. write the clearing document to active_cnx
+    # 5. write the clearing document to active_cnx, the bank receipt document to active_bs
     db_update: Dict[str, Any] = {"skipped": "dry_run" if dry_run else "disabled"}
     if not dry_run and update_db:
         if result in ("SUCCESS", "POSTED_NOT_CLEARED") and clearing_doc:
@@ -816,6 +818,18 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
                 logger.exception(f"{log}: SAP document {clearing_doc} posted, "
                                  f"but {CNX_TABLE}.{column} update failed: {e}")
                 db_update = {"error": str(e), "sap_document": clearing_doc}
+            # active_bs.documentid of the bank row with this UTR (only where still empty), as POST /api/bank/post
+            bank_doc = payment["belnr"] if payment else posted.get("Belnr")
+            if bank_doc and item["utr"]:
+                try:
+                    from bank_posting.document_link import link_document_ids
+
+                    db_update["active_bs"] = link_document_ids([{"assignment": item["utr"], "document_no": bank_doc}],
+                                                               org_id=item["org_id"], invoices=False)
+                except Exception as e:
+                    logger.exception(f"{log}: SAP document {bank_doc} posted, but active_bs.documentid "
+                                     f"update failed: {e}")
+                    db_update["active_bs"] = {"error": str(e), "sap_document": bank_doc}
         else:
             db_update = {"skipped": "nothing posted"}
 

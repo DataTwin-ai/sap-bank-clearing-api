@@ -66,7 +66,7 @@ Values a row (or the Excel file) leaves empty are filled from SAP; config.ini is
 | `company_code`, `customer` | request / Excel | SAP open item of the invoice (BSID) | DataTwin table | `[org:<org_id>]` |
 | `currency` | request / Excel `WAERS` | currency of the open invoice in SAP (BSID `WAERS`) | `[company:<bukrs>]` | |
 | `bank_gl` | request / Excel `NEWKO_2` / `HKONT` | SAP house bank account whose number is `bank_account` (Excel `BANKN`, T012K) | SAP: bank G/L of the latest earlier bank receipt (DZ, key 40, BSIS) of the customer, else of the company; then the company's only house bank account (T012K) | `[company:<bukrs>] bank_gl` |
-| `value_date` | request | posting date, when SAP's latest posting on that bank G/L has a value date | `value_date_required` in config | |
+| `value_date` | request | posting date, when SAP's latest posting on that bank G/L has a value date (if the G/L has no value date field in SAP, the posting is sent again without it, with a warning; the same for the assignment) | `value_date_required` in config | |
 
 An unknown `bank_account` makes the row INVALID. `POST /api/clearing/post` uses the same order.
 

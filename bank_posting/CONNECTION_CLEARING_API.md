@@ -275,7 +275,7 @@ DataTwin number next to the SAP number.
 | `match_by` | no | `BELNR` | SAP field that holds `invoice_ref`: `BELNR` (SAP document number), `XBLNR` or `ZUONR`. If it does not find every invoice in SAP but one other field finds all of them, that field is used and the response has a warning (e.g. `XBLNR` sent for a connection that holds SAP document numbers) |
 | `item_text` | no | `<connection_id> <utr>` | Text on the bank line |
 | `doc_type` | no | `DZ` | SAP document type |
-| `value_date` | no | `posting_date` if `value_date_required = true` | Required by bank G/Ls with field status G005 (24520000); must be left out for G001 (24500000) |
+| `value_date` | no | `posting_date` if `value_date_required = true` | Required by bank G/Ls with field status G005 (24520000); must be left out for G001 (24500000). If the bank G/L has no value date or assignment field (SAP: `Field BSEG-VALUT. / BSEG-ZUONR. does not exist`), the posting is sent again without that field and the response has a warning. |
 | `period` | no | | Only if needed |
 | `dry_run` | no | `false` | `true` = check only |
 | `update_db` | no | `true` | Write the clearing document to `active_cnx` |

@@ -1100,6 +1100,20 @@ def check_open_items(
     return errs, info
 
 
+# Optional bank line fields the RFCs leave out when listed in IV_SKIP_FIELDS (BSEG field -> name)
+BANK_LINE_OPTIONAL_FIELDS = {"VALUT": "value date", "ZUONR": "assignment", "SGTXT": "text",
+                             "HBKID": "house bank", "HKTID": "account ID"}
+# SAPMF05A 0300 = the G/L (bank) line screen of FB01 / FB05
+_BANK_LINE_FIELD_MISSING = re.compile(r"Field BSEG-(\w+)\.? does not exist in dynpro SAPMF05A 0300", re.I)
+
+
+def bank_fields_skipped_note(bank_gl: Any, fields: List[str]) -> str:
+    """Warning for bank line fields left out because the bank G/L's field status has no such field in SAP."""
+    names = ", ".join(f"{BANK_LINE_OPTIONAL_FIELDS[f]} ({f})" for f in fields)
+    return (f"left out on the bank line: {names} - SAP has no such field for bank G/L "
+            f"{alpha(bank_gl).lstrip('0')} (field status), so the posting was sent again without it")
+
+
 # ---------------------------------------------------------------------------
 # SAP posting client (RFC Z_BANK_POST_CLEAR via SOAP)
 # ---------------------------------------------------------------------------
@@ -1158,6 +1172,26 @@ class SAPBankPostingClient:
             raise RuntimeError(f"SOAP-RFC {fm}: unexpected response {r.text[:300]}")
         return resp
 
+    def _call_posting(self, fm: str, params: Dict[str, Any]) -> Tuple[Dict[str, str], List[str]]:
+        """
+        Posting RFC -> (EV_* output, bank line fields left out). A bank G/L whose field status hides an
+        optional field (new SAP: assignment on every bank G/L, value date on G001) makes SAP stop with
+        "Field BSEG-<field>. does not exist in dynpro SAPMF05A 0300" before anything is posted; the same
+        posting is then sent again with that field in IV_SKIP_FIELDS, so the RFC leaves it out.
+        """
+        skipped: List[str] = []
+        while True:
+            call = {**params, "IV_SKIP_FIELDS": ",".join(skipped) or None}
+            out = {el.tag: (el.text or "").strip() for el in self._call(fm, call)}
+            m = _BANK_LINE_FIELD_MISSING.search(out.get("EV_MESSAGE") or "")
+            if out.get("EV_STATUS") in ("S", "W", "D", "V") or not m:
+                return out, skipped
+            field = m.group(1).upper()
+            if field not in BANK_LINE_OPTIONAL_FIELDS or field in skipped:
+                return out, skipped
+            logger.info(f"[SAP RFC] {fm}: {out.get('EV_MESSAGE')} - posting again without {field} on the bank line")
+            skipped.append(field)
+
     def available(self) -> Tuple[bool, str]:
         try:
             self._call("RFC_GET_FUNCTION_INTERFACE", {"FUNCNAME": self.fm})
@@ -1191,15 +1225,15 @@ class SAPBankPostingClient:
             "IV_SIMULATE": "X" if simulate else None,
         }
         try:
-            resp = self._call(fm, params)
+            out, skipped = self._call_posting(fm, params)
         except Exception as e:
             return {"Status": "E", "Message": str(e)}
-        out = {el.tag: (el.text or "").strip() for el in resp}
         return {
             "Status": out.get("EV_STATUS"),
             "Belnr": out.get("EV_BELNR") or None,
             "Gjahr": out.get("EV_GJAHR") if out.get("EV_GJAHR") not in ("", "0000") else None,
             "Message": out.get("EV_MESSAGE"),
+            "SkippedFields": skipped,
         }
 
     def post(self, item_id: str, item: Dict[str, Any], match_by: str) -> Dict[str, Any]:
@@ -1225,10 +1259,9 @@ class SAPBankPostingClient:
             "IV_HKTID": item.get("house_bank_account") or None,
         }
         try:
-            resp = self._call(self.fm, params)
+            out, skipped = self._call_posting(self.fm, params)
         except Exception as e:
             return {"Status": "E", "Message": str(e)}
-        out = {el.tag: (el.text or "").strip() for el in resp}
         augdt = out.get("EV_AUGDT", "")
         return {
             "Status": out.get("EV_STATUS"),
@@ -1237,6 +1270,7 @@ class SAPBankPostingClient:
             "Augbl": out.get("EV_AUGBL"),
             "Augdt": augdt if augdt and not augdt.startswith("0000") else None,
             "Message": out.get("EV_MESSAGE"),
+            "SkippedFields": skipped,
         }
 
 
@@ -1432,6 +1466,8 @@ def process_bank_posting(
         sap_status = "simulated (nothing posted)" if ok else f"not simulated: {msg}"
         for item, res in (prepared if ok else []):
             d = client.post_only(item, client.fm, simulate=True)
+            if d.get("SkippedFields"):
+                res.setdefault("warnings", []).append(bank_fields_skipped_note(item["bank_gl"], d["SkippedFields"]))
             res["sap_simulation"] = d.get("Message")
             if d.get("Status") not in ("V", "D"):
                 res["status"] = "INVALID"
@@ -1452,6 +1488,8 @@ def process_bank_posting(
             sap_status = "ok"
             for item, res in prepared:
                 d = client.post_only(item, client.fm)
+                if d.get("SkippedFields"):
+                    res.setdefault("warnings", []).append(bank_fields_skipped_note(item["bank_gl"], d["SkippedFields"]))
                 st = d.get("Status")
                 res.update({
                     # D: this UTR is already posted in SAP; its document is returned (and linked) again
@@ -1465,6 +1503,8 @@ def process_bank_posting(
             sap_status = "ok"
             for n, (item, res) in enumerate(prepared, start=1):
                 d = client.post(f"{batch_id}-{n:04d}", item, item.get("match_by") or match_by)
+                if d.get("SkippedFields"):
+                    res.setdefault("warnings", []).append(bank_fields_skipped_note(item["bank_gl"], d["SkippedFields"]))
                 sap_st = d.get("Status")
                 success = sap_st == "S"
                 res.update(

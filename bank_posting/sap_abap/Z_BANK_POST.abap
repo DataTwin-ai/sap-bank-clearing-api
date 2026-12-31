@@ -15,6 +15,7 @@ FUNCTION z_bank_post
     VALUE(iv_sgtxt) TYPE sgtxt OPTIONAL
     VALUE(iv_hbkid) TYPE hbkid OPTIONAL
     VALUE(iv_hktid) TYPE hktid OPTIONAL
+    VALUE(iv_skip_fields) TYPE string OPTIONAL
     VALUE(iv_simulate) TYPE char1 OPTIONAL
   EXPORTING
     VALUE(ev_status) TYPE char1
@@ -109,23 +110,25 @@ FUNCTION z_bank_post
   WRITE iv_wrbtr TO lv_amount CURRENCY iv_waers LEFT-JUSTIFIED.
 
   " Line 1: bank G/L, posting key 40 (debit)
+  " IV_SKIP_FIELDS (e.g. 'VALUT,ZUONR'): optional bank line fields left out because the bank
+  " G/L's field status has no such field (SAP: 'Field BSEG-<x>. does not exist in dynpro SAPMF05A 0300')
   APPEND VALUE #( stype = 'P' count = 1 fnam = 'RF05A-NEWBS' fval = '40' ) TO lt_ftpost.
   APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-HKONT' fval = lv_hkont ) TO lt_ftpost.
   APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-WRBTR' fval = lv_amount ) TO lt_ftpost.
-  IF iv_zuonr IS NOT INITIAL.
+  IF iv_zuonr IS NOT INITIAL AND iv_skip_fields NS 'ZUONR'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-ZUONR' fval = iv_zuonr ) TO lt_ftpost.
   ENDIF.
-  IF iv_sgtxt IS NOT INITIAL.
+  IF iv_sgtxt IS NOT INITIAL AND iv_skip_fields NS 'SGTXT'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-SGTXT' fval = iv_sgtxt ) TO lt_ftpost.
   ENDIF.
-  IF iv_valut IS NOT INITIAL.
+  IF iv_valut IS NOT INITIAL AND iv_skip_fields NS 'VALUT'.
     WRITE iv_valut TO lv_date.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-VALUT' fval = lv_date ) TO lt_ftpost.
   ENDIF.
-  IF iv_hbkid IS NOT INITIAL.
+  IF iv_hbkid IS NOT INITIAL AND iv_skip_fields NS 'HBKID'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-HBKID' fval = iv_hbkid ) TO lt_ftpost.
   ENDIF.
-  IF iv_hktid IS NOT INITIAL.
+  IF iv_hktid IS NOT INITIAL AND iv_skip_fields NS 'HKTID'.
     APPEND VALUE #( stype = 'P' count = 1 fnam = 'BSEG-HKTID' fval = iv_hktid ) TO lt_ftpost.
   ENDIF.
 

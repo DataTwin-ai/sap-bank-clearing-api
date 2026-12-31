@@ -119,7 +119,7 @@ python -m bank_posting.posting "data/BANK EXCEL SHEET.xlsx" --dry-run   # CLI
 | `invoice_ref` | Value searched in the `match_by` field of the open item |
 | `utr` | Optional. Used as the header reference and for the duplicate check. **Send it** to avoid posting twice. |
 | `doc_type` | Default `DZ` |
-| `value_date` | Send only if the bank G/L shows the value-date field. Otherwise SAP fails with `BSEG-VALUT does not exist`. |
+| `value_date` | Send only if the bank G/L shows the value-date field. Otherwise SAP fails with `BSEG-VALUT does not exist`; the API then posts again without it and returns a warning (the same for the assignment, `BSEG-ZUONR`). |
 
 ### 4.3 Excel layout
 
@@ -298,7 +298,7 @@ Fix made during this run: the `BELNR` match padded the invoice number to 20 char
 |---|---|
 | `No open item in SAP ...` | Wrong customer, company code or reference, or `match_by` points to the wrong field. Check FBL5N. |
 | `Amount mismatch ...` | The bank amount must equal the open amount (partial payments are not supported). |
-| `Field BSEG-VALUT does not exist ...` | Don't send `value_date` for this bank G/L. |
+| `Field BSEG-VALUT / BSEG-ZUONR does not exist ...` | The API posts again without that bank line field by itself (warning `left out on the bank line`; RFC parameter `IV_SKIP_FIELDS`). Seen only when the RFC in SAP is older than 2026-12-31 and has no `IV_SKIP_FIELDS`. |
 | `Field BSEG-HKONT does not exist ...` | In the FM, change `BSEG-HKONT` to `RF05A-NEWKO`. |
 | `Posting period ... is not open` | Open the period in OB52. |
 | `UTR ... already posted in document ...` | Duplicate. This receipt is already in SAP. |

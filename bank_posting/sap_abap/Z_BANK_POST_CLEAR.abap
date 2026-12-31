@@ -16,6 +16,7 @@ FUNCTION z_bank_post_clear
     VALUE(iv_sgtxt) TYPE sgtxt OPTIONAL
     VALUE(iv_hbkid) TYPE hbkid OPTIONAL
     VALUE(iv_hktid) TYPE hktid OPTIONAL
+    VALUE(iv_skip_fields) TYPE string OPTIONAL
   EXPORTING
     VALUE(ev_status) TYPE char1
     VALUE(ev_belnr) TYPE belnr_d
@@ -137,23 +138,27 @@ FUNCTION z_bank_post_clear
   ENDIF.
 
   " Bank line (P) : posting key 40 = debit G/L
+  " IV_SKIP_FIELDS (e.g. 'VALUT,ZUONR'): optional bank line fields left out because the bank
+  " G/L's field status has no such field (SAP: 'Field BSEG-<x>. does not exist in dynpro SAPMF05A 0300')
   WRITE iv_wrbtr TO lv_amount CURRENCY iv_waers LEFT-JUSTIFIED.
   add_post 'P' 1 'RF05A-NEWBS' '40'.
   add_post 'P' 1 'BSEG-HKONT'  iv_hkont.
   add_post 'P' 1 'BSEG-WRBTR'  lv_amount.
-  add_post 'P' 1 'BSEG-ZUONR'  iv_invoice_ref.
-  IF iv_sgtxt IS NOT INITIAL.
+  IF iv_skip_fields NS 'ZUONR'.
+    add_post 'P' 1 'BSEG-ZUONR'  iv_invoice_ref.
+  ENDIF.
+  IF iv_sgtxt IS NOT INITIAL AND iv_skip_fields NS 'SGTXT'.
     add_post 'P' 1 'BSEG-SGTXT' iv_sgtxt.
   ENDIF.
-  IF iv_valut IS NOT INITIAL.
+  IF iv_valut IS NOT INITIAL AND iv_skip_fields NS 'VALUT'.
     WRITE iv_valut TO lv_date.
     add_post 'P' 1 'BSEG-VALUT' lv_date.
   ENDIF.
   " House bank / account ID: required by bank G/Ls whose field status asks for them
-  IF iv_hbkid IS NOT INITIAL.
+  IF iv_hbkid IS NOT INITIAL AND iv_skip_fields NS 'HBKID'.
     add_post 'P' 1 'BSEG-HBKID' iv_hbkid.
   ENDIF.
-  IF iv_hktid IS NOT INITIAL.
+  IF iv_hktid IS NOT INITIAL AND iv_skip_fields NS 'HKTID'.
     add_post 'P' 1 'BSEG-HKTID' iv_hktid.
   ENDIF.
 

@@ -41,6 +41,7 @@ from bank_posting.posting import (
     _blank,
     _text,
     alpha,
+    bank_fields_skipped_note,
     configured_sap_tables,
     db_company_codes,
     detect_match_by,
@@ -504,10 +505,9 @@ class SAPClearingClient(SAPBankPostingClient):
             "IV_HKTID": item["house_bank_account"] or None,
         }
         try:
-            resp = self._call(self.fm, params)
+            out, skipped = self._call_posting(self.fm, params)
         except Exception as e:
             return {"Status": "E", "Message": str(e)}
-        out = {el.tag: (el.text or "").strip() for el in resp}
         augdt = out.get("EV_AUGDT", "")
         return {
             "Status": out.get("EV_STATUS"),
@@ -517,6 +517,7 @@ class SAPClearingClient(SAPBankPostingClient):
             "Augdt": augdt if augdt and not augdt.startswith("0000") else None,
             "Cleared": int(out.get("EV_CLEARED") or 0),
             "Message": out.get("EV_MESSAGE"),
+            "SkippedFields": skipped,
         }
 
 
@@ -794,6 +795,10 @@ def process_clearing(payload: Dict[str, Any], dry_run: bool = False, update_db: 
             logger.info(f"{log}: POSTING in SAP ({client.fm}) amount={item['amount']} {item['currency']} "
                         f"invoices={[i['invoice_ref'] for i in item['invoices']]}")
             posted = client.post_connection(item, match_by)
+            if posted.get("SkippedFields"):
+                if "VALUT" in posted["SkippedFields"]:
+                    item["value_date"] = None
+                warnings.append(bank_fields_skipped_note(item["bank_gl"], posted["SkippedFields"]))
             result = {"S": "SUCCESS", "W": "POSTED_NOT_CLEARED"}.get(posted.get("Status"), "ERROR")
             message = posted.get("Message") or ("Posted" if result == "SUCCESS" else "Unknown SAP error")
             logger.info(f"{log} SAP: {result} document={posted.get('Belnr')}/{posted.get('Gjahr')} "

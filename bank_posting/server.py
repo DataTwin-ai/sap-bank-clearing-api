@@ -473,7 +473,7 @@ class ClearingRequest(BaseModel):
     period: Optional[str] = Field(default=None, description="Posting period 1-16 (optional)")
     dry_run: bool = Field(default=False, description="true = validate only, nothing posted / updated")
     update_db: bool = Field(
-        default=True, description="Write the SAP clearing document to active_cnx (cnx_clearing_column)"
+        default=True, description="Write the SAP clearing document to active_cnx (cnx_clearing_column) and the bank receipt document to active_bs.documentid"
     )
 
     if PYDANTIC_V2:
@@ -850,7 +850,8 @@ async def invoice_post(payload: InvoicePostRequest):
         "Clears one DataTwin connection (`active_cnx`: one bank receipt + 1..n invoices) in SAP with "
         "**one** document via `Z_BANK_POST_CLEAR_MULTI` (Dr bank G/L, every invoice cleared), then writes "
         "the clearing document number to `active_cnx.clearingdocid` (config `cnx_clearing_column`) on "
-        "every row of the connection.\n\n"
+        "every row of the connection, and the bank receipt document to `active_bs.documentid` of the bank "
+        "row with the connection's UTR.\n\n"
         "Invoices, amount and UTR default to the connection's rows. Bank amount must equal the sum of the "
         "invoices and each invoice must be open in SAP with exactly that amount (no partial clearing). "
         "`dry_run: true` = validate only."

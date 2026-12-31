@@ -7,63 +7,10 @@ The same posting is sent again with that field in IV_SKIP_FIELDS, so the RFC lea
 
 Only the SOAP call to SAP is replaced (FakeSAP); the API code runs for real.
 """
-import xml.etree.ElementTree as ET
-
 import pytest
 
 import bank_posting.posting as P
-from clearing_fixtures import INVOICE, ORG, UTR, connection, run_clearing, sap_index
-
-PERIOD_ERROR = "Posting period 009 2026 is not open"
-POSTED = {"EV_STATUS": "S", "EV_BELNR": "1400000001", "EV_GJAHR": "2026", "EV_AUGBL": "1400000001",
-          "EV_AUGDT": "2026-12-31", "EV_CLEARED": "1", "EV_MESSAGE": "Document 1400000001 posted"}
-
-
-def sap_response(fields):
-    el = ET.Element("Response")
-    for k, v in fields.items():
-        ET.SubElement(el, k).text = v
-    return el
-
-
-class FakeSAP:
-    """
-    SAP side of SOAP-RFC. The RFC fills the bank line with ZUONR (always), SGTXT and VALUT (when given),
-    except fields in IV_SKIP_FIELDS; FB01/FB05 stops on the first one the bank G/L's screen does not have.
-    """
-
-    def __init__(self, bank_line_fields=("ZUONR", "SGTXT", "VALUT"), period_open=True, missing_screen="0300"):
-        self.bank_line_fields = set(bank_line_fields)
-        self.period_open = period_open
-        self.missing_screen = missing_screen
-        self.postings = []  # (function module, IV_SKIP_FIELDS) per posting call
-
-    def call(self, client, fm, params):
-        if fm == "RFC_GET_FUNCTION_INTERFACE":
-            return sap_response({})
-        skip = params.get("IV_SKIP_FIELDS")
-        self.postings.append((fm, skip))
-        if not self.period_open:
-            return sap_response({"EV_STATUS": "E", "EV_MESSAGE": PERIOD_ERROR})
-        filled = [f for f, given in (("VALUT", params.get("IV_VALUT")), ("ZUONR", True), ("SGTXT", params.get("IV_SGTXT")))
-                  if given and f not in (skip or "").split(",")]
-        for f in filled:
-            if f not in self.bank_line_fields:
-                return sap_response({"EV_STATUS": "E", "EV_MESSAGE":
-                                     f"Field BSEG-{f}. does not exist in dynpro SAPMF05A {self.missing_screen}"})
-        return sap_response(POSTED)
-
-
-@pytest.fixture
-def sap(monkeypatch):
-    def _sap(**kw):
-        fake = FakeSAP(**kw)
-        monkeypatch.setattr(P, "load_sap_odata_config",
-                            lambda: {"host": "sap", "port": 44383, "client": "400", "user": "u", "password": "p"})
-        monkeypatch.setattr(P.SAPBankPostingClient, "_call", lambda client, fm, params: fake.call(client, fm, params))
-        return fake
-    return _sap
-
+from clearing_fixtures import INVOICE, ORG, PERIOD_ERROR, UTR, connection, run_clearing, sap_index
 
 def clear_connection(monkeypatch):
     return run_clearing(monkeypatch, connection([("1700500003", "446040.00")], "446040.00"), [INVOICE], "BELNR",

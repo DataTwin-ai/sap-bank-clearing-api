@@ -5,7 +5,7 @@ This page is for the team that calls the API from AR Inbox.
 | Step | Call | What SAP does | What is written in our DB |
 |---|---|---|---|
 | 1. Invoice | `POST /api/invoice/post` | Posts a **new** customer invoice and returns its document number | `active_bt3i.documentid` = SAP document number |
-| 2. Clearing | `POST /api/clearing/post` | Posts the bank receipt and clears **all** invoices of the connection in **one** document | `active_cnx.clearingdocid` = SAP clearing document number |
+| 2. Clearing | `POST /api/clearing/post` | Posts the bank receipt and clears **all** invoices of the connection in **one** document | `active_cnx.clearingdocid` = SAP clearing document number; `active_bs.documentid` = bank receipt document |
 | 3. Auto-match (optional) | `POST /api/clearing/match` | Finds which **SAP open invoices** a bank receipt pays, creates the connection and clears it (step 2 logic) | `active_cnx` rows (new connection), then `clearingdocid` |
 
 Step 2 finds each invoice in SAP through the `documentid` written in step 1, so run step 1 for every
@@ -278,7 +278,7 @@ DataTwin number next to the SAP number.
 | `value_date` | no | `posting_date` if `value_date_required = true` | Required by bank G/Ls with field status G005 (24520000); must be left out for G001 (24500000). If the bank G/L has no value date or assignment field (SAP: `Field BSEG-VALUT. / BSEG-ZUONR. does not exist`), the posting is sent again without that field and the response has a warning. |
 | `period` | no | | Only if needed |
 | `dry_run` | no | `false` | `true` = check only |
-| `update_db` | no | `true` | Write the clearing document to `active_cnx` |
+| `update_db` | no | `true` | Write the clearing document to `active_cnx` and the bank receipt document to `active_bs` |
 
 ### Checks (in this order, nothing is posted if one fails)
 
@@ -329,7 +329,7 @@ The posting document is also the clearing document (`AUGBL` of every invoice).
 ```
 
 After a real posting, `result` is `SUCCESS`, and `document_no` / `clearing_doc` / `clearing_date` hold the SAP
-document. `db_update` then shows `{"table": "active_cnx", "column": "clearingdocid", "value": "<doc>", "rows_updated": 3}`.
+document. `db_update` then shows `{"table": "active_cnx", "column": "clearingdocid", "value": "<doc>", "rows_updated": 3, "active_bs": {"bank_updated": 1, ...}}`.
 
 | `result` | Meaning | Posted in SAP? | DB written? |
 |---|---|---|---|
@@ -352,6 +352,11 @@ UPDATE public.active_cnx SET clearingdocid = '<clearing_doc>'
 ```
 
 Every row of the connection (bank and invoices) gets the same number. A value that is already there is never overwritten.
+
+The bank row in `active_bs` (`transactiontype = 'Bank'`, `transactionref` = the connection's UTR) gets the bank receipt
+document in `documentid` (the posting document; for a payment posted earlier with `clear = false`, that payment), only
+where `documentid` is still empty, the same way as `POST /api/bank/post`. If this update fails, the SAP result and
+`clearingdocid` stay; `db_update.active_bs.error` says why.
 
 ---
 
@@ -522,4 +527,4 @@ More rules for bank rows:
 | What | SAP | DB |
 |---|---|---|
 | Wrong invoice (step 1) | **FB08** reverse the invoice document (only while it is not cleared) | `UPDATE active_bt3i SET documentid = NULL WHERE orgid = '<org>' AND documentnumber = '<invoice_ref>' AND documentid = '<doc>';` |
-| Wrong clearing (step 2) | **FBRA** for the clearing document, "Resetting and reversing" | `UPDATE public.active_cnx SET clearingdocid = NULL WHERE orgid = '<org>' AND documentid = '<connection_id>' AND clearingdocid = '<doc>';` |
+| Wrong clearing (step 2) | **FBRA** for the clearing document, "Resetting and reversing" | `UPDATE public.active_cnx SET clearingdocid = NULL WHERE orgid = '<org>' AND documentid = '<connection_id>' AND clearingdocid = '<doc>';` and `UPDATE public.active_bs SET documentid = NULL WHERE orgid = '<org>' AND transactionref = '<utr>' AND documentid = '<doc>';` |
